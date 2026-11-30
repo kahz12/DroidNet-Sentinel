@@ -330,3 +330,86 @@ def test_get_latest_returns_none_when_all_scans_marker_only(tmp_path: Path, monk
     dbmod.save_scan("net-B", "20260101_000100", {"10.0.0.2": ["Shield intact"]})
 
     assert dbmod.get_latest_scan_with_services() is None
+
+
+# ── host metadata persistence & migration ─────────────────────────
+
+def test_save_scan_persists_and_loads_host_metadata(tmp_path: Path, monkeypatch):
+    db = tmp_path / "meta.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    targets = {
+        "10.0.0.10": ["80/tcp open http"],
+        "10.0.0.11": ["Shield intact"],
+    }
+    metadata = {
+        "10.0.0.10": {
+            "hostname": "living-tv",
+            "mac": "02:11:22:33:44:55",
+            "vendor": None,
+            "model": "Google Nest Mini",
+            "os": "Android 14",
+        },
+        "10.0.0.11": {"hostname": None, "mac": None, "vendor": None},
+    }
+    scan_id = dbmod.save_scan("home", "20261129_120000", targets, metadata)
+
+    expected_meta = {
+        "10.0.0.10": {
+            "hostname": "living-tv",
+            "mac": "02:11:22:33:44:55",
+            "model": "Google Nest Mini",
+            "os": "Android 14",
+        },
+    }
+    assert dbmod.get_all_scans()[0]["metadata"] == expected_meta
+    assert dbmod.get_all_scans_with_diffs()[0]["metadata"] == expected_meta
+    assert dbmod.get_scan_diff(scan_id)["metadata"] == expected_meta
+
+
+def test_init_db_migrates_legacy_hosts_table_without_metadata_columns(tmp_path: Path, monkeypatch):
+    db = tmp_path / "legacy_hosts.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE ports;
+        DROP TABLE hosts;
+        CREATE TABLE hosts (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            ip      TEXT    NOT NULL,
+            risk    TEXT    NOT NULL DEFAULT 'MINIMAL',
+            UNIQUE(scan_id, ip)
+        );
+        CREATE TABLE ports (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            host_id    INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+            port_entry TEXT    NOT NULL
+        );
+        INSERT INTO scans (id, network, scan_time, total_devices) VALUES (1, 'old', '20260101_000000', 1);
+        INSERT INTO hosts (id, scan_id, ip, risk) VALUES (1, 1, '10.0.0.5', 'MINIMAL');
+        INSERT INTO ports (host_id, port_entry) VALUES (1, 'Shield intact');
+    """)
+    conn.commit()
+    conn.close()
+
+    dbmod.init_db()
+    scans = dbmod.get_all_scans_with_diffs()
+    assert scans[0]["targets"] == {"10.0.0.5": ["Shield intact"]}
+    assert scans[0]["metadata"] == {}
+
+    new_id = dbmod.save_scan(
+        "old",
+        "20261129_130000",
+        {"10.0.0.5": ["Shield intact"]},
+        {"10.0.0.5": {"hostname": "phone", "os": "Android 15"}},
+    )
+    assert dbmod.get_scan_diff(new_id)["metadata"] == {
+        "10.0.0.5": {"hostname": "phone", "os": "Android 15"},
+    }

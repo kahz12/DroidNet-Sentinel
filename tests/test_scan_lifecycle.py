@@ -73,6 +73,7 @@ def test_scanner_cleans_responses_on_interrupt(monkeypatch):
 
 
 def test_discovery_failure_differs_from_empty(monkeypatch):
+    monkeypatch.setattr(sentinel, "get_local_subnet", lambda ip: "192.0.2.0/24")
     monkeypatch.setattr(sentinel, "_run_nmap_sn", lambda _: (1, ""))
     assert sentinel.ping_sweep("192.0.2.10", []) is None
     xml = '<nmaprun><runstats><finished exit="success"/></runstats></nmaprun>'
@@ -90,6 +91,7 @@ def test_interrupt_cancels_queued_scans(monkeypatch):
 
 
 def test_discovery_metadata(monkeypatch):
+    monkeypatch.setattr(sentinel, "get_local_subnet", lambda ip: "192.0.2.0/24")
     xml = '<nmaprun><host><status state="up"/><address addr="192.0.2.20" addrtype="ipv4"/><address addr="AA:BB:CC:DD:EE:FF" addrtype="mac" vendor="Vendor"/><hostnames><hostname name="device"/></hostnames></host><runstats><finished exit="success"/></runstats></nmaprun>'
     monkeypatch.setattr(sentinel, "_run_nmap_sn", lambda _: (0, xml))
     assert sentinel.ping_sweep("192.0.2.10", []) == {

@@ -45,3 +45,13 @@ def test_an_unknown_command_errors_without_the_banner():
     assert proc.returncode != 0
     assert "invalid choice" in proc.stderr
     assert _BANNER_MARK not in proc.stdout
+
+
+def test_pyproject_declares_cli_entrypoint_and_web_assets():
+    from droidnet.cli import main as cli_main
+
+    text = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'droidnet = "droidnet.cli:main"' in text
+    assert callable(cli_main)
+    assert list((_ROOT / "droidnet" / "web" / "templates").glob("*.html"))
+    assert list((_ROOT / "droidnet" / "web" / "static").glob("*.css"))

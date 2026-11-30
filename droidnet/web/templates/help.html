@@ -1,0 +1,226 @@
+{% extends "base.html" %}
+{% set active_nav = "help" %}
+
+{% block title %}Sentinel · Help{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>User guide</h1>
+    <p>How Sentinel works, how to read this dashboard, and how to use
+       every feature responsibly.</p>
+</div>
+
+<div class="layout">
+    <aside class="toc">
+        <h3>On this page</h3>
+        <a href="#overview">Overview</a>
+        <a href="#workflow">Typical workflow</a>
+        <a href="#features">Features</a>
+        <a href="#dashboard">Reading the dashboard</a>
+        <a href="#cve-alerts">CVE alerts</a>
+        <a href="#risk">Risk levels</a>
+        <a href="#api">API endpoints</a>
+        <a href="#security">Security &amp; ethics</a>
+    </aside>
+
+    <div class="doc">
+        <section id="overview">
+            <h2>What is Sentinel?</h2>
+            <p><strong>DroidNet Sentinel</strong> is a network-security
+               toolkit that audits the Wi-Fi networks you own or are
+               authorised to test. It discovers live hosts, fingerprints
+               open services, classifies risk, and tracks how the
+               network changes over time.</p>
+            <p>The CLI is the operator's surface; this web dashboard is
+               the read-only view of the audit history stored in
+               <code>sentinel.db</code>.</p>
+        </section>
+
+        <section id="workflow">
+            <h2>Typical workflow</h2>
+            <ol>
+                <li>Connect to the network you want to audit.</li>
+                <li>Run <code>python main.py scan</code> (one-shot) or
+                    <code>python main.py daemon</code> (continuous).</li>
+                <li>Open this dashboard to review the findings.</li>
+                <li>Use <code>python main.py hunt</code> to look up
+                    known exploits for the services you found.</li>
+                <li>Use <code>python main.py cve</code> to check the
+                    scan against recent CVEs, or
+                    <code>python main.py cve --all-time</code> for a full
+                    audit, then review them under <strong>CVE alerts</strong>.</li>
+            </ol>
+        </section>
+
+        <section id="features">
+            <h2>Features</h2>
+            <div class="feat-list">
+                <div class="feat">
+                    <h4>Sentinel — Network scan</h4>
+                    <p>Discovers live hosts, identifies device models and OS
+                       hints, performs a two-pass Nmap scan and stores results
+                       in the database.</p>
+                </div>
+                <div class="feat">
+                    <h4>Daemon mode</h4>
+                    <p>Runs Sentinel in the background on a fixed cadence
+                       and emits Telegram alerts with diffs when something
+                       changes.</p>
+                </div>
+                <div class="feat">
+                    <h4>Hunter</h4>
+                    <p>Cross-references the latest scan against Exploit-DB
+                       via <code>searchsploit</code>, Vulners or the offline
+                       catalogue.</p>
+                </div>
+                <div class="feat">
+                    <h4>CVE Watcher</h4>
+                    <p>Matches the detected software versions against the
+                       NVD: recent CVEs by default, or every date with
+                       <code>--all-time</code>. Results appear under
+                       CVE alerts.</p>
+                </div>
+                <div class="feat">
+                    <h4>Spoofer (ARP)</h4>
+                    <p>Manual ARP-poisoning tool for cutting access to
+                       an IP. <strong>Authorised use only.</strong></p>
+                </div>
+                <div class="feat">
+                    <h4>Deauther (802.11)</h4>
+                    <p>Sends 802.11 deauth frames against a target or
+                       broadcast. Requires monitor mode and root.</p>
+                </div>
+            </div>
+        </section>
+
+        <section id="dashboard">
+            <h2>Reading the dashboard</h2>
+            <p>Each card represents one scan of one network. Hosts are
+               coloured by risk and decorated with badges and discovered
+               identity (hostname, model/vendor, OS hint and MAC):</p>
+            <ul>
+                <li><strong>Network</strong> — the SSID or CIDR of the
+                    audited segment.</li>
+                <li><strong>Devices</strong> — total hosts that responded
+                    in this scan.</li>
+                <li><span class="badge badge-new">new</span> — host
+                    seen for the first time vs the previous scan of
+                    the same network.</li>
+                <li><strong>Disappeared</strong> — host that was present
+                    in the previous scan and is missing now.</li>
+                <li><strong>Port changes</strong> — diff of open services
+                    between this scan and the previous one
+                    (<span class="inline-added">+ added</span> /
+                    <span class="inline-removed">- removed</span>).</li>
+            </ul>
+            <p>Press <span class="kbd">Ctrl</span> + <span class="kbd">F</span>
+               to filter visible cards by IP, hostname or service banner.</p>
+        </section>
+
+        <section id="cve-alerts">
+            <h2>CVE alerts</h2>
+            <p>The <strong>CVE alerts</strong> page lists the known
+               vulnerabilities CVE Watcher matched against the software
+               it detected, most urgent first: by severity, then CVSS
+               score. A host with alerts also shows a badge such as
+               <span class="badge badge-cve r-critical">4 CVEs</span> on its scan
+               card, coloured by its worst alert; it opens the page
+               filtered to that host.</p>
+            <ul>
+                <li><strong>CPE</strong> — NVD itself matched the exact
+                    detected version against the CVE.</li>
+                <li><strong>Candidate</strong> — NVD has not analysed the
+                    CVE yet; the affected versions were read from its
+                    description. Verify before acting.</li>
+                <li><strong>First detected</strong> — when CVE Watcher
+                    first stored the alert (UTC).</li>
+            </ul>
+            <p>Each row expands to show the impact summary and the CVE
+               description; the CVE identifier links to its NVD page.
+               The list is filled by <code>python main.py cve</code>;
+               the dashboard only reads it.</p>
+        </section>
+
+        <section id="risk">
+            <h2>Risk levels</h2>
+            <p>Sentinel assigns one risk label per host based on the
+               set of open TCP ports it found:</p>
+            <table class="risk-table">
+                <tr><th>Label</th><th>Trigger</th><th>What it means</th></tr>
+                <tr>
+                    <td><span class="pill r-critical">CRITICAL</span></td>
+                    <td>FTP / Telnet / SMB / NetBIOS / RDP</td>
+                    <td>High-impact service that should not be
+                        exposed on a typical home network.</td>
+                </tr>
+                <tr>
+                    <td><span class="pill r-medium">MEDIUM</span></td>
+                    <td>HTTP / HTTP-alt / DNS / SSDP / NFS / MQTT / CoAP</td>
+                    <td>Service exposed to the LAN. Often expected,
+                        but worth a banner check.</td>
+                </tr>
+                <tr>
+                    <td><span class="pill r-low">LOW</span></td>
+                    <td>Other open ports</td>
+                    <td>Open service that did not match the higher
+                        tiers. Worth a banner inspection.</td>
+                </tr>
+                <tr>
+                    <td><span class="pill r-minimal">MINIMAL</span></td>
+                    <td>No open ports</td>
+                    <td>Host is reachable but exposes no services.</td>
+                </tr>
+                <tr>
+                    <td><span class="pill r-unknown">UNKNOWN</span></td>
+                    <td>Failed or inconclusive scan</td>
+                    <td>The host could not be assessed. Retry before
+                        drawing conclusions about its exposure.</td>
+                </tr>
+            </table>
+        </section>
+
+        <section id="api">
+            <h2>API endpoints</h2>
+            <p>All endpoints require an authenticated session and
+               return JSON. Useful for piping into your own tooling.</p>
+            <ul>
+                <li><code>GET /api/reports</code> — every stored scan
+                    (including device metadata).</li>
+                <li><code>GET /api/reports?page=1&amp;per_page=20</code> —
+                    a page of scans (maximum 100). Follow the response's
+                    next-page Link header to retrieve more.</li>
+                <li><code>GET /api/scan/&lt;id&gt;/diff</code> — diff
+                    of one scan against the previous scan of the same
+                    network.</li>
+                <li><code>GET /api/alerts</code> — every CVE alert, most
+                    urgent first. Accepts <code>network</code>,
+                    <code>ip</code> and <code>severity</code> filters,
+                    like the CVE alerts page.</li>
+                <li><code>GET /api/guard-log</code> — recent ARP-cut
+                    guardian events. Accepts <code>action</code> and
+                    <code>limit</code> filters.</li>
+            </ul>
+        </section>
+
+        <section id="security">
+            <h2>Security &amp; ethics</h2>
+            <ul>
+                <li>Sentinel is an offensive-security tool. Only use it
+                    on networks you own or have explicit written
+                    authorisation to test.</li>
+                <li>The dashboard is loopback-bound by default. Bind
+                    to LAN only behind a TLS proxy (nginx / caddy);
+                    credentials travel in plaintext otherwise. Set
+                    <code>SENTINEL_SECURE_COOKIES=1</code> behind HTTPS.</li>
+                <li>Auto-generated passwords are stored at
+                    <code>~/.sentinel/credentials</code> with mode
+                    <code>0600</code>. Override with the
+                    <code>SENTINEL_PASS</code> environment variable.</li>
+                <li>Login is rate-limited (5 attempts per minute per
+                    IP); login and sign-out are protected by a
+                    per-session CSRF token.</li>
+            </ul>
+        </section>
+    </div>
+</div>
+{% endblock %}

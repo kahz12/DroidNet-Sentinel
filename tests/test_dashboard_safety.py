@@ -92,4 +92,74 @@ def test_security_headers_present():
     assert resp.headers.get("X-Content-Type-Options") == "nosniff"
     assert resp.headers.get("X-Frame-Options") == "DENY"
     assert resp.headers.get("Referrer-Policy") == "same-origin"
-    assert "default-src 'self'" in resp.headers.get("Content-Security-Policy", "")
+    csp = resp.headers.get("Content-Security-Policy", "")
+    assert "default-src 'self'" in csp
+    assert "style-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+
+
+def test_logout_requires_post_and_valid_csrf():
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+        sess["_csrf_token"] = "tok-123"
+
+    # GET /logout is refused; session stays intact.
+    assert client.get("/logout").status_code == 405
+    with client.session_transaction() as sess:
+        assert sess.get("authenticated") is True
+
+    # POST /logout without valid CSRF is rejected with 400; session stays intact.
+    assert client.post("/logout", data={"_csrf": "wrong"}).status_code == 400
+    with client.session_transaction() as sess:
+        assert sess.get("authenticated") is True
+
+    # POST /logout with valid CSRF clears session and redirects to /login.
+    resp = client.post("/logout", data={"_csrf": "tok-123"})
+    assert resp.status_code == 302
+    assert "/login" in resp.headers["Location"]
+    with client.session_transaction() as sess:
+        assert not sess.get("authenticated")
+
+
+def test_guard_log_web_and_api_views(monkeypatch, tmp_path):
+    from droidnet.core import database as db
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "guard.db")
+    db.init_db()
+    db.record_guard_event("guard_start", network=None, reason="daemon")
+    db.record_guard_event("cut", ip="192.0.2.50", network="<script>x</script>", reason="not in trusted_ips")
+    db.record_guard_event("restore", ip="192.0.2.50", network="Home")
+
+    # Requires authentication.
+    anon = dash.app.test_client()
+    assert anon.get("/guard-log").status_code == 302
+    assert anon.get("/api/guard-log").status_code == 302
+
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+
+    page = client.get("/guard-log").get_data(as_text=True)
+    assert "<script>x</script>" not in page
+    assert "&lt;script&gt;x&lt;/script&gt;" in page
+    assert "192.0.2.50" in page
+
+    filtered = client.get("/guard-log?action=cut").get_data(as_text=True)
+    assert "not in trusted_ips" in filtered
+
+    api_all = client.get("/api/guard-log").get_json()
+    assert len(api_all) == 3
+    api_cut = client.get("/api/guard-log?action=cut&limit=10").get_json()
+    assert [e["action"] for e in api_cut] == ["cut"]
+    assert client.get("/api/guard-log?limit=abc").status_code == 400
+
+
+def test_create_app_honours_secure_cookies_env(monkeypatch):
+    monkeypatch.setenv("SENTINEL_SECURE_COOKIES", "1")
+    app_secure = dash.create_app()
+    assert app_secure.config["SESSION_COOKIE_SECURE"] is True
+
+    monkeypatch.delenv("SENTINEL_SECURE_COOKIES", raising=False)
+    app_default = dash.create_app()
+    assert app_default.config["SESSION_COOKIE_SECURE"] is False

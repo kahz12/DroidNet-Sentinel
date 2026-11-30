@@ -5,6 +5,8 @@ Evaluates the host environment to determine which modules and tools
 are available. Works on both Android (Termux) and Linux PC.
 """
 
+import importlib.util
+
 from rich.console import Console
 
 from droidnet import config
@@ -20,6 +22,11 @@ from droidnet.platform.utils import (
 console = Console()
 
 
+def _scapy_available() -> bool:
+    """Return True if the scapy package is installed (fast spec check, no import)."""
+    return importlib.util.find_spec("scapy") is not None
+
+
 def evaluate_system() -> dict:
     """
     Probe what this host offers the modules: platform, privileges, the
@@ -32,6 +39,7 @@ def evaluate_system() -> dict:
             is_root              – bool
             raw_sockets_enabled  – bool (requires root)
             monitor_mode_capable – bool (requires root + iw)
+            scapy_available      – bool (optional Python package for Deauther / Spoofer fallback)
             default_iface        – str
             tools                – dict[str, bool]
     """
@@ -43,6 +51,7 @@ def evaluate_system() -> dict:
         "is_root":              is_root,
         "raw_sockets_enabled":  is_root,
         "monitor_mode_capable": is_root and has_command("iw"),
+        "scapy_available":      _scapy_available(),
         "default_iface":        get_default_iface(),
         "tools":                get_available_tools(),
     }
@@ -70,11 +79,15 @@ def display_capabilities(env_state: dict) -> None:
     #   "ok"       — fully available, no note.
     #   "degraded" — runs in a reduced mode; the note says which.
     #   "missing"  — cannot run; the note says what it needs.
-    # Hunter is the degraded case: without searchsploit it still works, through
-    # Vulners when VULNERS_API_KEY is set or else the Exploit-DB catalogue it
-    # downloads on first use. Flagging it as missing would send users after a
-    # package they may not have (exploitdb has no Termux build).
+    # Hunter and Spoofer have degraded modes: Hunter falls back to Vulners or
+    # the offline Exploit-DB catalogue when searchsploit is absent, and Spoofer
+    # falls back to Scapy when arpspoof (dsniff) is absent.
     has = env_state["tools"].get
+    has_nmap     = has("nmap", False)
+    has_arpspoof = has("arpspoof", False)
+    has_iw       = has("iw", False)
+    has_scapy    = bool(env_state.get("scapy_available", False))
+
     hunter = "ok" if has("searchsploit", False) else "degraded"
     hunter_note = ("no searchsploit: Vulners API" if config.VULNERS_API_KEY else
                    "no searchsploit: Exploit-DB catalogue, downloaded on first use")
@@ -83,18 +96,38 @@ def display_capabilities(env_state: dict) -> None:
         """Name only the requirements still unmet, so an installed tool is not asked for."""
         return "Requires " + " + ".join(label for label, met in needs if not met)
 
+    if env_state["raw_sockets_enabled"] and has_arpspoof:
+        spoofer_state, spoofer_note = "ok", ""
+    elif env_state["raw_sockets_enabled"] and has_scapy:
+        spoofer_state, spoofer_note = "degraded", "no arpspoof: Scapy fallback"
+    else:
+        spoofer_state = "missing"
+        spoofer_note = requires(
+            ("root", env_state["raw_sockets_enabled"]),
+            ("arpspoof (or scapy)", has_arpspoof or has_scapy),
+        )
+
+    deauther_ok = env_state["monitor_mode_capable"] and has_scapy
+    deauther_note = requires(
+        ("root", env_state["is_root"]),
+        ("iw", has_iw),
+        ("scapy", has_scapy),
+        # Monitor mode stays listed when deauther is unavailable: the probe
+        # cannot verify chipset support until monitor mode is activated.
+        ("monitor mode", env_state["monitor_mode_capable"]),
+    )
+
     modules = [
-        ("Sentinel (Network scan)",    "ok",     ""),
+        ("Sentinel (Network scan)",
+         "ok" if has_nmap else "missing",
+         "" if has_nmap else "Requires nmap"),
         ("Hunter (Exploit lookup)",    hunter,   hunter_note),
+        ("CVE Watcher (NVD lookup)",   "ok",     ""),
         ("Dashboard (Command Center)", "ok",     ""),
-        ("Spoofer (ARP MitM)",
-         "ok" if env_state["raw_sockets_enabled"] and has("arpspoof", False) else "missing",
-         requires(("root", env_state["raw_sockets_enabled"]), ("arpspoof", has("arpspoof", False)))),
-        # Monitor mode stays listed: the probe cannot tell whether the Wi-Fi
-        # adapter supports it, only whether root and a tool to enable it exist.
+        ("Spoofer (ARP MitM)",         spoofer_state, spoofer_note),
         ("Deauther (802.11 DoS)",
-         "ok" if env_state["monitor_mode_capable"] else "missing",
-         requires(("root", env_state["is_root"]), ("iw", has("iw", False)), ("monitor mode", False))),
+         "ok" if deauther_ok else "missing",
+         deauther_note),
     ]
 
     marks = {"ok": "[green]+[/green]", "degraded": "[yellow]~[/yellow]", "missing": "[red]x[/red]"}

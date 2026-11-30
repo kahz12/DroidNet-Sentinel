@@ -63,9 +63,9 @@ def test_no_requests_verify_false():
 
 def test_no_jinja_autoescape_disabled():
     """
-    No `autoescape=False` and no `|safe` filter on user-controlled values.
-    The dashboard relies on Flask's default autoescape; turning it off
-    would re-open XSS via DB-stored banners or SSIDs.
+    No `autoescape=False` in Python and no `|safe` or `autoescape false` in
+    Jinja HTML templates. The dashboard relies on Flask's default autoescape;
+    turning it off would re-open XSS via DB-stored banners or SSIDs.
     """
     pattern = re.compile(r"autoescape\s*=\s*False")
     offenders: list[str] = []
@@ -75,7 +75,12 @@ def test_no_jinja_autoescape_disabled():
             code = line.split("#", 1)[0]
             if pattern.search(code):
                 offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}")
-    assert not offenders, "autoescape=False is forbidden:\n" + "\n".join(offenders)
+    tpl_pattern = re.compile(r"\|\s*safe\b|autoescape\s+false", re.IGNORECASE)
+    for tpl in sorted((DROIDNET / "web" / "templates").glob("*.html")):
+        for lineno, line in enumerate(tpl.read_text().splitlines(), start=1):
+            if tpl_pattern.search(line):
+                offenders.append(f"{tpl.relative_to(ROOT)}:{lineno}: {line.strip()}")
+    assert not offenders, "Disabling Jinja autoescape or using |safe is forbidden:\n" + "\n".join(offenders)
 
 
 # ── Invariant 4: scan_id route uses int converter ───────────────────

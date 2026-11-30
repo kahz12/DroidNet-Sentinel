@@ -129,10 +129,15 @@ def init_db() -> None:
             );
 
             CREATE TABLE IF NOT EXISTS hosts (
-                id      INTEGER PRIMARY KEY AUTOINCREMENT,
-                scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
-                ip      TEXT    NOT NULL,
-                risk    TEXT    NOT NULL DEFAULT 'MINIMAL',
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id  INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+                ip       TEXT    NOT NULL,
+                risk     TEXT    NOT NULL DEFAULT 'MINIMAL',
+                hostname TEXT,
+                mac      TEXT,
+                vendor   TEXT,
+                model    TEXT,
+                os       TEXT,
                 UNIQUE(scan_id, ip)
             );
 
@@ -249,28 +254,46 @@ def init_db() -> None:
             c.execute("ALTER TABLE cve_alerts ADD COLUMN notified_key TEXT")
             c.execute(f"UPDATE cve_alerts SET notified_key = {_NOTIFIED_KEY_SQL}")
 
+        # Schema migration: device identity columns on hosts (hostname, MAC,
+        # vendor, model and passive DHCP OS hint). Nullable so older scans keep
+        # reading cleanly without backfill.
+        host_columns = {r["name"] for r in c.execute("PRAGMA table_info(hosts)")}
+        for col in _HOST_META_COLS:
+            if col not in host_columns:
+                c.execute(f"ALTER TABLE hosts ADD COLUMN {col} TEXT")
+
 
 # ══════════════════════════════════════════════════════════════════
 #  Internal helpers
 # ══════════════════════════════════════════════════════════════════
 
+_HOST_META_COLS = ("hostname", "mac", "vendor", "model", "os")
+
+
 def _hosts_for_scan(c: sqlite3.Connection, scan_id: int) -> dict[str, list[str]]:
     """Return {ip: [port_entries]} for a given scan_id (reuses open connection)."""
-    return _hosts_for_scans(c, [scan_id])[scan_id]
+    return _hosts_data_for_scans(c, [scan_id])[0][scan_id]
 
 
-def _hosts_and_risks_for_scans(
+def _hosts_data_for_scans(
     c: sqlite3.Connection, scan_ids
-) -> tuple[dict[int, dict[str, list[str]]], dict[int, dict[str, str]]]:
-    """Batch-load snapshots and stored host risk labels in bounded chunks."""
+) -> tuple[
+    dict[int, dict[str, list[str]]],
+    dict[int, dict[str, str]],
+    dict[int, dict[str, dict[str, str]]],
+]:
+    """Batch-load targets, stored risk labels and device metadata in bounded chunks."""
     ids = list(dict.fromkeys(scan_ids))
-    targets = {scan_id: {} for scan_id in ids}
-    risks   = {scan_id: {} for scan_id in ids}
+    targets:  dict[int, dict[str, list[str]]]      = {scan_id: {} for scan_id in ids}
+    risks:    dict[int, dict[str, str]]            = {scan_id: {} for scan_id in ids}
+    metadata: dict[int, dict[str, dict[str, str]]] = {scan_id: {} for scan_id in ids}
     for start in range(0, len(ids), 400):
         chunk = ids[start:start + 400]
         placeholders = ",".join("?" for _ in chunk)
         rows = c.execute(f"""
-            SELECT h.scan_id, h.ip, h.risk, p.port_entry
+            SELECT h.scan_id, h.ip, h.risk,
+                   h.hostname, h.mac, h.vendor, h.model, h.os,
+                   p.port_entry
             FROM hosts h LEFT JOIN ports p ON p.host_id = h.id
             WHERE h.scan_id IN ({placeholders}) ORDER BY h.id, p.id
         """, chunk)
@@ -280,15 +303,12 @@ def _hosts_and_risks_for_scans(
             ports   = targets[scan_id].setdefault(ip, [])
             if ip not in risks[scan_id]:
                 risks[scan_id][ip] = row["risk"]
+                meta = {col: row[col] for col in _HOST_META_COLS if row[col]}
+                if meta:
+                    metadata[scan_id][ip] = meta
             if row["port_entry"] is not None:
                 ports.append(row["port_entry"])
-    return targets, risks
-
-
-def _hosts_for_scans(c: sqlite3.Connection, scan_ids) -> dict[int, dict[str, list[str]]]:
-    """Batch-load snapshots, including hosts without ports, in bounded chunks."""
-    targets, _ = _hosts_and_risks_for_scans(c, scan_ids)
-    return targets
+    return targets, risks, metadata
 
 
 def _compute_diff(
@@ -329,7 +349,12 @@ def _compute_diff(
 #  Write
 # ══════════════════════════════════════════════════════════════════
 
-def save_scan(network: str, scan_time: str, targets: dict) -> int:
+def save_scan(
+    network: str,
+    scan_time: str,
+    targets: dict,
+    metadata: dict[str, dict] | None = None,
+) -> int:
     """
     Persist a complete scan result to the database.
 
@@ -337,10 +362,13 @@ def save_scan(network: str, scan_time: str, targets: dict) -> int:
         network   : SSID name.
         scan_time : Timestamp string (YYYYmmdd_HHMMSS).
         targets   : {ip: [port_entry, ...]} dict from deep_scan().
+        metadata  : Optional {ip: {hostname, mac, vendor, model, os}} from
+                    discovery, device identification and DHCP fingerprinting.
 
     Returns:
         The auto-generated scan ID.
     """
+    metadata = metadata or {}
     with _conn() as c:
         cur = c.execute(
             "INSERT INTO scans (network, scan_time, total_devices) VALUES (?, ?, ?)",
@@ -349,9 +377,17 @@ def save_scan(network: str, scan_time: str, targets: dict) -> int:
         scan_id = cur.lastrowid
 
         for ip, ports in targets.items():
+            meta = metadata.get(ip) or {}
             cur = c.execute(
-                "INSERT OR IGNORE INTO hosts (scan_id, ip, risk) VALUES (?, ?, ?)",
-                (scan_id, ip, classify_risk(ports)),
+                "INSERT OR IGNORE INTO hosts "
+                "(scan_id, ip, risk, hostname, mac, vendor, model, os) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    scan_id,
+                    ip,
+                    classify_risk(ports),
+                    *(meta.get(col) or None for col in _HOST_META_COLS),
+                ),
             )
             host_id = cur.lastrowid
             if host_id:
@@ -368,16 +404,17 @@ def save_scan(network: str, scan_time: str, targets: dict) -> int:
 # ══════════════════════════════════════════════════════════════════
 
 def get_all_scans(limit: int | None = None, offset: int = 0) -> list[dict]:
-    """Return scans with targets, newest first; optionally paginate."""
+    """Return scans with targets and device metadata, newest first; optionally paginate."""
     with _conn() as c:
         c.execute("BEGIN")
         scans = c.execute("SELECT * FROM scans ORDER BY id DESC LIMIT ? OFFSET ?",
                           (-1 if limit is None else int(limit), max(0, int(offset)))).fetchall()
-        targets = _hosts_for_scans(c, [scan["id"] for scan in scans])
+        targets, _, metadata = _hosts_data_for_scans(c, [scan["id"] for scan in scans])
         result = []
         for scan in scans:
             d = dict(scan)
-            d["targets"] = targets[d["id"]]
+            d["targets"]  = targets[d["id"]]
+            d["metadata"] = metadata[d["id"]]
             result.append(d)
     return result
 
@@ -406,6 +443,7 @@ def get_all_scans_with_diffs(
         gone_ips     : IPs that disappeared since the previous scan
         port_changes : {ip: {"added": [...], "removed": [...]}}
         risks        : {ip: plain-text risk label}
+        metadata     : {ip: {hostname, mac, vendor, model, os}} (populated keys only)
     """
     with _conn() as c:
         c.execute("BEGIN")
@@ -416,13 +454,14 @@ def get_all_scans_with_diffs(
             FROM scans s ORDER BY s.id DESC LIMIT ? OFFSET ?
         """, (-1 if limit is None else int(limit), max(0, int(offset)))).fetchall()
         ids = {row["id"] for row in scans} | {row["previous_id"] for row in scans if row["previous_id"] is not None}
-        targets, risks = _hosts_and_risks_for_scans(c, ids)
+        targets, risks, metadata = _hosts_data_for_scans(c, ids)
         result = []
 
         for scan in scans:
             d = dict(scan)
-            d["targets"] = targets[d["id"]]
-            d["risks"]   = risks[d["id"]]
+            d["targets"]  = targets[d["id"]]
+            d["risks"]    = risks[d["id"]]
+            d["metadata"] = metadata[d["id"]]
 
             prev_id = d.pop("previous_id")
             if prev_id is not None:
@@ -459,9 +498,11 @@ def get_scan_diff(scan_id: int) -> dict:
         """, (d["network"], scan_id)).fetchone()
 
         ids = [scan_id, prev["id"]] if prev else [scan_id]
-        targets, risks = _hosts_and_risks_for_scans(c, ids)
-        d["targets"] = targets[scan_id]
-        d["risks"]   = risks[scan_id]
+        targets, risks, metadata = _hosts_data_for_scans(c, ids)
+        d["targets"]      = targets[scan_id]
+        d["risks"]        = risks[scan_id]
+        d["metadata"]     = metadata[scan_id]
+        d["has_previous"] = prev is not None
 
         if prev:
             prev_targets = targets[prev["id"]]
@@ -690,7 +731,8 @@ def get_latest_scan_with_services() -> dict | None:
 
 # Actions recorded by the ARP-cut guardian. Anything else is rejected so a
 # typo cannot quietly fill the journal with a bogus action.
-_GUARD_ACTIONS = frozenset({"cut", "restore", "guard_start", "guard_stop", "refused"})
+GUARD_ACTIONS = ("cut", "restore", "refused", "guard_start", "guard_stop")
+_GUARD_ACTIONS = frozenset(GUARD_ACTIONS)
 
 
 def record_guard_event(action: str, ip: str | None = None,
@@ -715,12 +757,20 @@ def record_guard_event(action: str, ip: str | None = None,
         log.warning("guard journal write failed (%s): %s", action, exc)
 
 
-def get_guard_events(limit: int = 50) -> list[dict]:
+def get_guard_events(limit: int = 50, action: str | None = None) -> list[dict]:
     """Return the most recent guard-journal events, newest first."""
+    bounded = max(1, int(limit))
     with _conn() as c:
-        rows = c.execute(
-            "SELECT id, ts, action, ip, network, reason "
-            "FROM guard_events ORDER BY id DESC LIMIT ?",
-            (max(1, int(limit)),),
-        ).fetchall()
+        if action:
+            rows = c.execute(
+                "SELECT id, ts, action, ip, network, reason "
+                "FROM guard_events WHERE action = ? ORDER BY id DESC LIMIT ?",
+                (action, bounded),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT id, ts, action, ip, network, reason "
+                "FROM guard_events ORDER BY id DESC LIMIT ?",
+                (bounded,),
+            ).fetchall()
     return [dict(row) for row in rows]

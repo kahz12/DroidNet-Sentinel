@@ -10,6 +10,7 @@ Supported platforms:
 """
 
 import functools
+import ipaddress
 import os
 import re
 import platform
@@ -180,6 +181,50 @@ def get_default_gateway(local_ip: str | None = None) -> str | None:
     if local_ip and local_ip.count(".") == 3:
         return ".".join(local_ip.split(".")[:-1]) + ".1"
     return None
+
+
+# Minimum prefix length allowed for an automatic host-discovery sweep.
+# /22 covers 1,024 addresses (fast on a LAN); wider masks such as /16 or /20
+# are capped to the /24 containing the local IP so discovery stays within its
+# time budget and does not flood a large campus or corporate Wi-Fi.
+_MIN_AUTO_SUBNET_PREFIX = 22
+_MAX_AUTO_SUBNET_PREFIX = 30
+_INET_CIDR_RE = re.compile(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)\b")
+
+
+def get_local_subnet(ip_address: str, min_prefix: int = _MIN_AUTO_SUBNET_PREFIX) -> str:
+    """
+    Return the IPv4 CIDR subnet to sweep for *ip_address*.
+
+    Reads the real interface prefix via ``ip -o -f inet addr show`` so /23,
+    /22 or smaller subnets like /28 are swept accurately instead of assuming
+    /24. Very wide networks (prefix < *min_prefix*, e.g. /16) and point-to-point
+    links (prefix > 30) fall back to the /24 containing *ip_address*, as does
+    any failure to query ``ip``.
+    """
+    fallback = str(ipaddress.IPv4Interface(f"{ip_address}/24").network)
+    try:
+        proc = subprocess.run(
+            ["ip", "-o", "-f", "inet", "addr", "show"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_COMMAND_TIMEOUT,
+        )
+        out = proc.stdout if proc.returncode == 0 else ""
+    except Exception:
+        return fallback
+
+    for addr, raw_prefix in _INET_CIDR_RE.findall(out or ""):
+        if addr != ip_address:
+            continue
+        try:
+            prefix = int(raw_prefix)
+            iface = ipaddress.IPv4Interface(f"{addr}/{prefix}")
+        except ValueError:
+            continue
+        if min_prefix <= prefix <= _MAX_AUTO_SUBNET_PREFIX:
+            return str(iface.network)
+        return fallback
+
+    return fallback
 
 
 # ══════════════════════════════════════════════════════════════════

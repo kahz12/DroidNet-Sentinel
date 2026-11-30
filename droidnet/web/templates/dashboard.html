@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% set active_nav = "dashboard" %}
+
+{% block title %}Sentinel · Dashboard{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Network audit history</h1>
+    <p>Recent scans, diffs and risk assessment for every host on the
+       networks you have audited.</p>
+</div>
+
+<section class="summary">
+    <div class="stat info"><div class="label">Total scans</div>
+         <div class="value">{{ total }}</div></div>
+    <div class="stat warn"><div class="label">New hosts (page)</div>
+         <div class="value">{{ stats.new_count }}</div></div>
+    <div class="stat bad"><div class="label">Critical hosts (page)</div>
+         <div class="value">{{ stats.crit_count }}</div></div>
+    <div class="stat ok"><div class="label">Page</div>
+         <div class="value">{{ page }} / {{ total_pages }}</div></div>
+    <a class="stat {{ 'bad' if cve.urgent else 'info' }}" href="{{ url_for('alerts_page') }}">
+        <div class="label">CVE alerts</div>
+        <div class="value">{{ cve.total }}</div>
+        <div class="sub">{{ cve.critical }} critical · {{ cve.high }} high</div>
+    </a>
+</section>
+
+<div class="legend">
+    <span><span class="dot r-critical"></span>Critical — high-risk service</span>
+    <span><span class="dot r-medium"></span>Medium — exposed service</span>
+    <span><span class="dot r-low"></span>Low — open ports, low impact</span>
+    <span><span class="dot r-minimal"></span>Minimal — no open ports</span>
+    <span><span class="dot r-unknown"></span>Unknown — scan failed, retry</span>
+    <a class="help-link" href="{{ url_for('help_page') }}">What does this mean?</a>
+</div>
+
+<div class="grid">
+{% for scan in scans %}
+    <article class="scan">
+        <header class="scan-head">
+            <div class="scan-net">
+                <span class="label">Network</span>
+                <span>{{ scan.network }}</span>
+            </div>
+            <div class="scan-meta">
+                <span>{{ scan.scan_time }}</span>
+                <span class="pill">{{ scan.total_devices }} devices</span>
+                {% if scan.new_ips %}
+                    <span class="pill new">+{{ scan.new_ips|length }} new</span>
+                {% endif %}
+                {% if scan.gone_ips %}
+                    <span class="pill gone">-{{ scan.gone_ips|length }} gone</span>
+                {% endif %}
+            </div>
+        </header>
+
+        <div class="scan-body">
+        {% for ip, ports in scan.targets.items() %}
+            {% set risk    = scan.risks.get(ip, 'MINIMAL') %}
+            {% set is_new  = ip in scan.new_ips %}
+            {% set is_vuln = risk in ('CRITICAL', 'MEDIUM', 'LOW') %}
+            {% set is_unknown = not is_vuln and risk != 'MINIMAL' %}
+            <div class="host {% if is_new %}new{% elif is_vuln %}vuln{% elif is_unknown %}unknown{% endif %}">
+                <div class="host-head">
+                    <span class="ip">{{ ip }}</span>
+                    {% if is_new %}<span class="badge badge-new">new</span>{% endif %}
+                    <span class="risk
+                        {% if risk == 'CRITICAL' %}r-critical
+                        {% elif risk == 'MEDIUM'  %}r-medium
+                        {% elif risk == 'LOW'   %}r-low
+                        {% elif risk == 'MINIMAL' %}r-minimal
+                        {% else %}r-unknown{% endif %}">{{ risk }}</span>
+                    {% set cves = cve_hosts.get((scan.network, ip)) %}
+                    {% if cves %}
+                    <a class="badge badge-cve {{ severity_class.get(cves.worst, 'r-unknown') }}" href="{{ url_for('alerts_page', network=scan.network, ip=ip) }}" title="Known CVE alerts for this host">{{ cves.count }} CVE{{ 's' if cves.count != 1 }}</a>
+                    {% endif %}
+                </div>
+
+                {% set ident = (scan.identities or {}).get(ip) %}
+                {% if ident %}
+                <div class="host-meta">
+                    {% if ident.hostname %}<span class="hname">{{ ident.hostname }}</span>{% endif %}
+                    {% if ident.device %}<span class="hdevice{% if ident.randomized %} rand{% endif %}">{{ ident.device }}</span>{% endif %}
+                    {% if ident.os %}<span class="hos">{{ ident.os }}</span>{% endif %}
+                    {% if ident.mac %}<span class="hmac">{{ ident.mac }}</span>{% endif %}
+                </div>
+                {% endif %}
+
+                <div class="ports">
+                {% for port in ports %}
+                    {% if is_unknown %}
+                        <span class="unknown-line">? {{ port }}</span>
+                    {% elif is_vuln %}
+                        <span class="bad-line">! {{ port }}</span>
+                    {% else %}
+                        <span class="ok-line">+ {{ port }}</span>
+                    {% endif %}
+                {% endfor %}
+                </div>
+
+                {% if ip in scan.port_changes %}
+                <div class="diff-box">
+                    <div class="diff-label">Port changes since last scan</div>
+                    {% for p in scan.port_changes[ip].added %}
+                        <span class="added">+ {{ p }}</span>
+                    {% endfor %}
+                    {% for p in scan.port_changes[ip].removed %}
+                        <span class="removed">- {{ p }}</span>
+                    {% endfor %}
+                </div>
+                {% endif %}
+            </div>
+        {% endfor %}
+
+        {% if scan.gone_ips %}
+        <div class="gone-list">
+            Disappeared since last scan: {{ scan.gone_ips | join(', ') }}
+        </div>
+        {% endif %}
+        </div>
+    </article>
+{% else %}
+    <div class="empty">
+        <div class="big">No scans yet</div>
+        <p>The database is empty. Run a Sentinel scan to populate it.</p>
+        <a href="{{ url_for('help_page') }}">Open the user guide</a>
+    </div>
+{% endfor %}
+</div>
+
+{% if total_pages > 1 %}
+<nav class="pager">
+    {% if has_prev %}
+        <a href="{{ url_for('index', page=page-1, per_page=per_page) }}">← Previous</a>
+    {% else %}
+        <span class="disabled">← Previous</span>
+    {% endif %}
+    <span>Page {{ page }} of {{ total_pages }} · {{ total }} scans</span>
+    {% if has_next %}
+        <a href="{{ url_for('index', page=page+1, per_page=per_page) }}">Next →</a>
+    {% else %}
+        <span class="disabled">Next →</span>
+    {% endif %}
+</nav>
+{% endif %}
+{% endblock %}

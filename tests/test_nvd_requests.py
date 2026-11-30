@@ -197,3 +197,27 @@ def test_parse_nvd_payload_evaluates_best_metric_once_per_cve(monkeypatch):
     assert parsed[0]["attack_vector"] == "NETWORK"
     assert calls == 1
 
+
+def test_prune_nvd_cache_removes_only_stale_cache_files(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(cve, "NVD_CACHE_DIR", tmp_path)
+    today = datetime.now(timezone.utc).date()
+    today_tag = today.strftime("%Y%m%d")
+    yesterday_tag = (today - timedelta(days=1)).strftime("%Y%m%d")
+    old_tag = (today - timedelta(days=5)).strftime("%Y%m%d")
+
+    keep_today = tmp_path / f"0123456789abcdef_{today_tag}.json"
+    keep_yesterday = tmp_path / f"fedcba9876543210_{yesterday_tag}.json"
+    stale_file = tmp_path / f"abcdef0123456789_{old_tag}.json"
+    unrelated = tmp_path / "notes.json"
+
+    for f in (keep_today, keep_yesterday, stale_file, unrelated):
+        f.write_text("{}", encoding="utf-8")
+
+    assert cve.prune_nvd_cache(max_age_days=1) == 1
+    assert not stale_file.exists()
+    assert keep_today.exists()
+    assert keep_yesterday.exists()
+    assert unrelated.exists()
+

@@ -43,12 +43,13 @@ def _isolated_history_db(tmp_path, monkeypatch):
     """
     from droidnet import config
     from droidnet.core import database
+    from droidnet.modules import cve_watcher
     monkeypatch.setattr(database, "DB_PATH", tmp_path / "isolated-history.db")
     database.init_db()
-    # Hunter's offline catalogue lives in a throwaway directory, and a Vulners
-    # key from the developer's environment never reaches a test.
+    # Hunter's offline catalogue, NVD cache, and developer API keys stay isolated.
     monkeypatch.setattr(config, "EXPLOITDB_DIR", tmp_path / "exploitdb_cache")
     monkeypatch.setattr(config, "VULNERS_API_KEY", "")
+    monkeypatch.setattr(cve_watcher, "NVD_CACHE_DIR", tmp_path / "nvd_cache")
 
 
 @pytest.fixture(autouse=True)

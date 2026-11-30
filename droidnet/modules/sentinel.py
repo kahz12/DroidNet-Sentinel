@@ -30,7 +30,13 @@ from droidnet.config       import (
     REPORTS_DIR,
     load_user_config,
 )
-from droidnet.core.database  import init_db, save_scan, purge_old_scans, record_guard_event
+from droidnet.core.database  import (
+    get_scan_diff,
+    init_db,
+    purge_old_scans,
+    record_guard_event,
+    save_scan,
+)
 from droidnet.core.devices   import is_locally_administered, mdns_probe, reverse_lookup
 from droidnet.core.dhcp      import DhcpListener, os_hint
 from droidnet.core.guard     import terminating_signals
@@ -42,6 +48,7 @@ from droidnet.core.upnp      import cast_probe, ssdp_probe
 from droidnet.platform.utils import (
     get_default_iface,
     get_default_gateway,
+    get_local_subnet,
     get_wifi_info,
     wake_lock,
 )
@@ -200,9 +207,16 @@ def _run_nmap_sn(args: list[str]) -> tuple[int, str]:
         return 1, ""
 
 
-def ping_sweep(ip_address: str, excluded: list[str]) -> dict[str, dict] | None:
+def ping_sweep(
+    ip_address: str,
+    excluded: list[str],
+    subnet: str | None = None,
+) -> dict[str, dict] | None:
     """
-    Host discovery on the /24 subnet of *ip_address*.
+    Host discovery on the local subnet of *ip_address*.
+
+    Detects the real interface CIDR via ``get_local_subnet`` (falling back to
+    ``/24`` when unavailable or wider than ``/22``) unless *subnet* is given.
 
     Primary:  nmap -sn (default probes — ICMP+ARP under root, TCP otherwise).
     Fallback: nmap -PE -PA80 -PS22,80,443 -sn  (more explicit probes
@@ -211,16 +225,17 @@ def ping_sweep(ip_address: str, excluded: list[str]) -> dict[str, dict] | None:
     Args:
         ip_address : Local IP of this device (e.g. 192.168.1.100).
         excluded   : IPs to skip (at minimum: our own IP).
+        subnet     : Optional explicit CIDR to sweep instead of auto-detecting.
 
     Returns:
         {ip: {"hostname": ..., "mac": ..., "vendor": ...}}
     """
-    subnet      = ".".join(ip_address.split(".")[:-1]) + ".0/24"
+    target_subnet = subnet or get_local_subnet(ip_address)
     exclude_arg = ["--exclude", ",".join(excluded)] if excluded else []
 
     completed_empty = False
     for probes in ([], ["-PE", "-PA80", "-PS22,80,443"]):
-        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *probes, subnet] + exclude_arg)
+        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *probes, target_subnet] + exclude_arg)
         if rc != 0:
             continue
         try:
@@ -675,9 +690,13 @@ def _sanitize_ssid(ssid: str) -> str:
     return re.sub(r'[^\w\-]', '_', ssid) or "unknown"
 
 
-def save_report(ssid: str, scan_data: dict) -> Path:
+def save_report(
+    ssid: str,
+    scan_data: dict,
+    metadata: dict[str, dict] | None = None,
+) -> Path:
     """
-    Save *scan_data* to reports/<SSID>_<timestamp>.json.
+    Save *scan_data* (and optional device *metadata*) to reports/<SSID>_<timestamp>.json.
 
     Returns:
         Path to the created file.
@@ -691,8 +710,18 @@ def save_report(ssid: str, scan_data: dict) -> Path:
     if filename.resolve().parent != REPORTS_DIR.resolve():
         raise ValueError(f"Report path escapes REPORTS_DIR: {filename}")
 
+    payload: dict = {"network": ssid, "time": ts, "targets": scan_data}
+    if metadata:
+        host_meta = {
+            ip: {k: v for k, v in meta.items() if v}
+            for ip, meta in metadata.items()
+            if ip in scan_data and isinstance(meta, dict) and any(meta.values())
+        }
+        if host_meta:
+            payload["metadata"] = host_meta
+
     with filename.open("w") as fh:
-        json.dump({"network": ssid, "time": ts, "targets": scan_data}, fh, indent=4)
+        json.dump(payload, fh, indent=4)
 
     return filename
 
@@ -701,14 +730,98 @@ def save_report(ssid: str, scan_data: dict) -> Path:
 #  Main scan loop
 # ══════════════════════════════════════════════════════════════════
 
-def _build_sentinel_report(ssid: str, live_count: int) -> str:
-    """Telegram (HTML mode) summary of one scan. The SSID is attacker-controlled."""
-    return (
-        "🛡️ <b>DroidNet Sentinel Report</b>\n\n"
-        f"📡 <b>Network:</b> <code>{escape_html(ssid)}</code>\n"
-        f"🎯 <b>Live targets:</b> {live_count}\n"
-        "⚠️ <b>Check the Command Center for details.</b>"
+def _host_tag(ip: str, metadata: dict[str, dict] | None) -> str:
+    """Plain label for *ip*, appending hostname or model when known."""
+    meta = (metadata or {}).get(ip) or {}
+    label = meta.get("hostname") or meta.get("model") or meta.get("vendor")
+    if label:
+        return f"{ip} ({str(label)[:32]})"
+    return ip
+
+
+def _format_ip_list(ips: list[str], metadata: dict[str, dict] | None, limit: int = 5) -> str:
+    shown = [escape_html(_host_tag(ip, metadata)) for ip in ips[:limit]]
+    text = ", ".join(shown)
+    if len(ips) > limit:
+        text += f" (+{len(ips) - limit} more)"
+    return text
+
+
+def _build_sentinel_report(
+    ssid: str,
+    live_count: int,
+    diff: dict | None = None,
+) -> str:
+    """Telegram (HTML mode) summary of one scan, enriched with diff details when available."""
+    lines = [
+        "🛡️ <b>DroidNet Sentinel Report</b>\n",
+        f"📡 <b>Network:</b> <code>{escape_html(ssid)}</code>",
+        f"🎯 <b>Live targets:</b> {live_count}",
+    ]
+    if diff:
+        meta         = diff.get("metadata") or {}
+        new_ips      = diff.get("new_ips") or []
+        gone_ips     = diff.get("gone_ips") or []
+        port_changes = diff.get("port_changes") or {}
+        critical_ips = sorted(
+            ip for ip, risk in (diff.get("risks") or {}).items() if risk == "CRITICAL"
+        )
+        if critical_ips:
+            lines.append(
+                f"🚨 <b>Critical ({len(critical_ips)}):</b> "
+                f"{_format_ip_list(critical_ips, meta)}"
+            )
+        if new_ips:
+            lines.append(
+                f"🆕 <b>New hosts ({len(new_ips)}):</b> "
+                f"{_format_ip_list(new_ips, meta)}"
+            )
+        if gone_ips:
+            lines.append(
+                f"👋 <b>Gone hosts ({len(gone_ips)}):</b> "
+                f"{_format_ip_list(gone_ips, meta)}"
+            )
+        if port_changes:
+            changed = []
+            for ip, delta in list(port_changes.items())[:5]:
+                added = len(delta.get("added") or [])
+                removed = len(delta.get("removed") or [])
+                changed.append(f"{escape_html(ip)} (+{added}/-{removed})")
+            if len(port_changes) > 5:
+                changed.append(f"+{len(port_changes) - 5} more")
+            lines.append(f"🔀 <b>Port changes:</b> {', '.join(changed)}")
+    lines.append("⚠️ <b>Check the Command Center for details.</b>")
+    return "\n".join(lines)
+
+
+def _build_local_summary(ssid: str, live_count: int, diff: dict | None) -> str:
+    """Short plain-text summary for OS notifications."""
+    base = f"{live_count} hosts analysed on {ssid}"
+    if not diff:
+        return base
+    parts = []
+    if diff.get("new_ips"):
+        parts.append(f"+{len(diff['new_ips'])} new")
+    if diff.get("gone_ips"):
+        parts.append(f"-{len(diff['gone_ips'])} gone")
+    if diff.get("port_changes"):
+        parts.append(f"{len(diff['port_changes'])} port change(s)")
+    crit = sum(1 for r in (diff.get("risks") or {}).values() if r == "CRITICAL")
+    if crit:
+        parts.append(f"{crit} CRITICAL")
+    return f"{base} ({', '.join(parts)})" if parts else base
+
+
+def _should_alert_scan(interactive: bool, diff: dict | None) -> bool:
+    """In interactive scans always alert; in daemon mode alert on first scan,
+    any diff (new/gone hosts or port changes) or CRITICAL hosts."""
+    if interactive or not diff or not diff.get("has_previous"):
+        return True
+    has_changes = bool(
+        diff.get("new_ips") or diff.get("gone_ips") or diff.get("port_changes")
     )
+    has_critical = any(r == "CRITICAL" for r in (diff.get("risks") or {}).values())
+    return has_changes or has_critical
 
 
 def run_sentinel(interactive: bool = True, auto_cut: bool = False) -> None:
@@ -826,8 +939,8 @@ def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
                 # After the port scan, so requests heard while it ran count too.
                 add_dhcp_fingerprints(metadata, dhcp)
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_report(current_ssid, results)
-                save_scan(current_ssid, ts, results)
+                save_report(current_ssid, results, metadata)
+                scan_id = save_scan(current_ssid, ts, results, metadata)
                 display_results_table(current_ssid, results, metadata)
                 log.info("scan finished network=%s hosts=%d", current_ssid, len(live_ips))
                 if auto_cut:
@@ -837,11 +950,15 @@ def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
                     log.warning("scan empty network=%s (no hosts detected)",
                                 current_ssid)
 
-                send_alert(
-                    title       = "Sentinel Alert",
-                    local_msg   = f"{len(live_ips)} hosts analysed on {current_ssid}",
-                    telegram_msg= _build_sentinel_report(current_ssid, len(live_ips)),
-                )
+                diff = get_scan_diff(scan_id) if isinstance(scan_id, int) else {}
+                if _should_alert_scan(interactive, diff):
+                    send_alert(
+                        title       = "Sentinel Alert",
+                        local_msg   = _build_local_summary(current_ssid, len(live_ips), diff),
+                        telegram_msg= _build_sentinel_report(current_ssid, len(live_ips), diff),
+                    )
+                else:
+                    log.info("scan unchanged network=%s; skipping redundant alert", current_ssid)
 
                 last_ssid, last_scan_time = current_ssid, now
 

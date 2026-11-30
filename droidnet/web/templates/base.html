@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Sentinel{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <nav class="topbar">
+        <div class="brand">
+            <span class="logo">S</span>
+            <span class="name">Sentinel</span>
+            <span class="ver">Command Center</span>
+        </div>
+        <div class="nav">
+            <a {% if active_nav == 'dashboard' %}class="active" {% endif %}href="{{ url_for('index') }}">Dashboard</a>
+            <a {% if active_nav == 'alerts' %}class="active" {% endif %}href="{{ url_for('alerts_page') }}">CVE alerts</a>
+            <a {% if active_nav == 'guard' %}class="active" {% endif %}href="{{ url_for('guard_log_page') }}">Guard log</a>
+            <a {% if active_nav == 'help' %}class="active" {% endif %}href="{{ url_for('help_page') }}">Help</a>
+            <form class="logout-form" method="post" action="{{ url_for('logout') }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <button class="danger" type="submit">Sign out</button>
+            </form>
+        </div>
+    </nav>
+
+    <main class="container">
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

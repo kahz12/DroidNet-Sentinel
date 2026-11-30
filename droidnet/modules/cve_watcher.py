@@ -301,11 +301,48 @@ def _keyword_candidates(cves: list[dict], name: str, version: str,
 #  NVD response cache (JSON per query + UTC day)
 # ══════════════════════════════════════════════════════════════════
 
+_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{16}_(\d{8})\.json$")
+
+
 def _cache_path(query_id: str) -> Path:
     """Cache file path for a specific query + day."""
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
     digest = hashlib.sha1(query_id.encode("utf-8")).hexdigest()[:16]
     return NVD_CACHE_DIR / f"{digest}_{day}.json"
+
+
+def prune_nvd_cache(max_age_days: int = 1) -> int:
+    """Remove stale NVD cache files from earlier UTC days.
+
+    Cache keys embed YYYYMMDD so files from earlier days are never read again.
+    Keeping *max_age_days* (default 1) leaves today and yesterday untouched and
+    only unlinks files matching our exact ``<16-hex>_<YYYYMMDD>.json`` pattern.
+    """
+    if max_age_days < 0 or not NVD_CACHE_DIR.is_dir():
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).date()
+    removed = 0
+    try:
+        entries = list(NVD_CACHE_DIR.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        match = _CACHE_FILE_RE.fullmatch(entry.name)
+        if not match:
+            continue
+        try:
+            file_day = datetime.strptime(match.group(1), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if file_day < cutoff:
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                continue
+    if removed:
+        log.debug("nvd cache pruned removed=%d", removed)
+    return removed
 
 
 def _cache_load(query_id: str) -> list[dict] | None:
@@ -985,6 +1022,7 @@ def run_cve_watcher(days_back: int | None = 120, show_history: bool = False) -> 
     """
     _check_days_back(days_back)
     init_db()
+    prune_nvd_cache()
     all_matches = CVEWatchResult()
 
     window = ("CVEs of any publication date (full audit)" if days_back is None

@@ -71,3 +71,24 @@ def test_cve_report_labels_match_type(kind, label):
 def test_sentinel_report_is_valid_html():
     text = visible_text(sentinel._build_sentinel_report(HOSTILE, 3))
     assert HOSTILE in text and "3" in text
+
+
+def test_sentinel_report_with_diff_and_hostile_metadata_is_valid_html():
+    diff = {
+        "new_ips": [f"192.0.2.{i}" for i in range(1, 8)],
+        "gone_ips": ["192.0.2.99"],
+        "port_changes": {
+            "192.0.2.1": {"added": ["22/tcp open ssh"], "removed": ["80/tcp open http"]},
+        },
+        "risks": {"192.0.2.1": "CRITICAL"},
+        "metadata": {"192.0.2.1": {"hostname": HOSTILE}},
+    }
+    report = sentinel._build_sentinel_report(HOSTILE, 7, diff=diff)
+    text = visible_text(report)
+    assert HOSTILE in text
+    assert "Critical (1)" in text
+    assert "New hosts (7)" in text
+    assert "+2 more" in text
+    assert "Gone hosts (1)" in text
+    assert "192.0.2.99" in text
+    assert "192.0.2.1 (+1/-1)" in text

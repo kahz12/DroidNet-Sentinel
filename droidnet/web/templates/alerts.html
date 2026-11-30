@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% set active_nav = "alerts" %}
+
+{% block title %}Sentinel · CVE alerts{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>CVE alerts</h1>
+    <p>Known vulnerabilities matched against the software detected on
+       your networks, most urgent first. CVE Watcher fills this list;
+       the dashboard only reads it.</p>
+</div>
+
+<section class="summary">
+    <div class="stat info"><div class="label">Alerts shown</div>
+         <div class="value">{{ alerts|length }}</div></div>
+    <div class="stat bad"><div class="label">Critical</div>
+         <div class="value">{{ counts.CRITICAL }}</div></div>
+    <div class="stat high"><div class="label">High</div>
+         <div class="value">{{ counts.HIGH }}</div></div>
+    <div class="stat warn"><div class="label">Medium</div>
+         <div class="value">{{ counts.MEDIUM }}</div></div>
+    <div class="stat info"><div class="label">Low and other</div>
+         <div class="value">{{ counts.OTHER }}</div></div>
+</section>
+
+<form class="filters" method="get" action="{{ url_for('alerts_page') }}">
+    <label>Network
+        <select name="network">
+            <option value="">All networks</option>
+            {% for net in networks %}
+            <option value="{{ net }}" {% if net == filters.network %}selected{% endif %}>{{ net }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label>Severity
+        <select name="severity">
+            <option value="">Any severity</option>
+            {% for sev in severities %}
+            <option value="{{ sev }}" {% if sev == filters.severity %}selected{% endif %}>{{ sev|capitalize }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    {% if filters.ip %}<input type="hidden" name="ip" value="{{ filters.ip }}">{% endif %}
+    <button type="submit">Apply</button>
+    {% if filtered %}<a class="clear" href="{{ url_for('alerts_page') }}">Clear filters</a>{% endif %}
+</form>
+{% if filters.ip %}
+<p class="host-filter">Showing host <code>{{ filters.ip }}</code> only ·
+   <a href="{{ url_for('alerts_page', network=filters.network, severity=filters.severity) }}">show every host</a></p>
+{% endif %}
+
+{% if alerts %}
+<div class="table-wrap">
+<table class="alerts">
+    <thead>
+        <tr><th>Severity</th><th>Score</th><th>CVE</th><th>Host</th>
+            <th>Service</th><th>Match</th><th>First detected</th></tr>
+    </thead>
+    <tbody>
+    {% for a in alerts %}
+        <tr class="main">
+            <td><span class="pill {{ severity_class.get(a.severity, 'r-unknown') }}">{{ a.severity }}</span></td>
+            <td class="num">{{ '%.1f'|format(a.score) if a.score is not none else '—' }}</td>
+            <td class="mono">{% if a.nvd_url %}<a href="{{ a.nvd_url }}" target="_blank" rel="noopener noreferrer">{{ a.cve_id }}</a>{% else %}{{ a.cve_id }}{% endif %}</td>
+            <td class="mono"><a href="{{ url_for('alerts_page', network=a.network, ip=a.ip) }}">{{ a.ip }}</a>
+                <div class="sub">{{ a.network }}</div></td>
+            <td>{{ a.service }}</td>
+            <td>{% if a.match_type == 'candidate' %}<span class="tag candidate" title="Affected versions read from the CVE description; NVD has not confirmed them">Candidate</span>{% else %}<span class="tag" title="NVD matched the exact detected version">CPE</span>{% endif %}</td>
+            <td class="mono sub">{{ a.detected }}</td>
+        </tr>
+        <tr class="details">
+            <td colspan="7">
+                <details>
+                    <summary>Impact and description</summary>
+                    {% if a.impact %}
+                    <ul class="impact">{% for part in a.impact.split(' | ') %}<li>{{ part }}</li>{% endfor %}</ul>
+                    {% endif %}
+                    <p class="desc">{{ a.summary }}</p>
+                </details>
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% elif filtered %}
+    <div class="empty">
+        <div class="big">No alerts match these filters</div>
+        <a href="{{ url_for('alerts_page') }}">Show all alerts</a>
+    </div>
+{% else %}
+    <div class="empty">
+        <div class="big">No CVE alerts yet</div>
+        <p>Run <code>python main.py cve</code> after a scan, or
+           <code>python main.py cve --all-time</code> for a full audit of
+           every publication date. Matches appear here.</p>
+        <a href="{{ url_for('help_page') }}#cve-alerts">How CVE alerts work</a>
+    </div>
+{% endif %}
+{% endblock %}

@@ -57,6 +57,7 @@ def _block_external_effects(monkeypatch, tmp_path):
     monkeypatch.setattr(sentinel, "get_wifi_info", _forbid("sentinel.get_wifi_info"))
     monkeypatch.setattr(sentinel, "get_default_gateway", _forbid("sentinel.get_default_gateway"))
     monkeypatch.setattr(sentinel, "get_default_iface", _forbid("sentinel.get_default_iface"))
+    monkeypatch.setattr(sentinel, "get_local_subnet", lambda ip: f"{ip.rsplit('.', 1)[0]}.0/24")
     monkeypatch.setattr(sentinel, "REPORTS_DIR", tmp_path / "reports")
     monkeypatch.setattr(sentinel.time, "sleep", _forbid_sleep)
 
@@ -106,8 +107,8 @@ def _stub_scan_pipeline(monkeypatch, metadata, scan_results, order=None):
         identify_devices=_wrap("identify_devices", lambda meta, ip: None),
         deep_scan=_wrap("deep_scan", lambda ips: dict(scan_results)),
         add_dhcp_fingerprints=_wrap("add_dhcp_fingerprints", lambda meta, dhcp: None),
-        save_report=_wrap("save_report", lambda ssid, res: None),
-        save_scan=_wrap("save_scan", lambda ssid, ts, res: 1),
+        save_report=_wrap("save_report", lambda ssid, res, meta=None: None),
+        save_scan=_wrap("save_scan", lambda ssid, ts, res, meta=None: 1),
         display_results_table=_wrap("display_results_table", lambda ssid, res, meta: None),
         cut_unknowns=_wrap("cut_unknowns", lambda *a, **k: None),
         send_alert=_wrap("send_alert", lambda **k: None),
@@ -240,6 +241,14 @@ def test_ping_sweep_primary_argv_with_and_without_excludes(monkeypatch):
     calls.clear()
     assert sentinel.ping_sweep("192.0.2.10", []) == expected_hosts
     assert calls == [["nmap", "-sn", "-oX", "-", "192.0.2.0/24"]]
+
+
+def test_ping_sweep_uses_detected_non_24_subnet(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sentinel, "get_local_subnet", lambda _ip: "10.10.0.0/23")
+    monkeypatch.setattr(sentinel, "_run_nmap_sn", lambda argv: (calls.append(argv), (0, _ONE_HOST_XML))[1])
+    sentinel.ping_sweep("10.10.1.50", ["10.10.1.50"])
+    assert calls == [["nmap", "-sn", "-oX", "-", "10.10.0.0/23", "--exclude", "10.10.1.50"]]
 
 
 @pytest.mark.parametrize("bad_primary", [
@@ -515,6 +524,35 @@ def test_save_report_creates_reports_dir_and_writes_json(monkeypatch):
     }
 
 
+def test_save_report_includes_populated_device_metadata(monkeypatch):
+    _freeze_now(monkeypatch, lambda: datetime(2026, 11, 24, 9, 8, 7))
+
+    scan_data = {
+        "192.0.2.5": ["80/tcp open http nginx 1.18.0"],
+        "192.0.2.6": ["Shield intact"],
+    }
+    metadata = {
+        "192.0.2.5": {"hostname": "nas.lan", "mac": "aa:bb:cc:dd:ee:ff",
+                      "vendor": "Synology", "model": None, "os": "Linux"},
+        "192.0.2.6": {"hostname": None, "mac": None, "vendor": None},
+        "192.0.2.99": {"hostname": "stale"},
+    }
+    path = sentinel.save_report("Home", scan_data, metadata)
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "network": "Home",
+        "time": "20261124_090807",
+        "targets": scan_data,
+        "metadata": {
+            "192.0.2.5": {
+                "hostname": "nas.lan",
+                "mac": "aa:bb:cc:dd:ee:ff",
+                "vendor": "Synology",
+                "os": "Linux",
+            },
+        },
+    }
+
+
 def test_save_report_traversal_ssid_stays_inside_reports_dir(monkeypatch):
     _freeze_now(monkeypatch, lambda: datetime(2026, 11, 24, 9, 8, 7))
 
@@ -775,3 +813,58 @@ def test_loop_interactive_without_auto_cut_returns_without_waiting(monkeypatch):
     stubs.cut_unknowns.assert_not_called()
     jobs.wait.assert_not_called()
     assert "Press Ctrl+C to stop active responses and restore ARP." not in text_of()
+
+
+def test_daemon_skips_redundant_alert_when_unchanged_and_alerts_on_diff(monkeypatch):
+    from droidnet.core import database as db
+
+    t0 = datetime(2026, 6, 1, 12, 0, 0)
+    clock = [t0]
+    _freeze_now(monkeypatch, lambda: clock[0])
+    _record_output(monkeypatch)
+    monkeypatch.setattr(sentinel, "get_wifi_info", lambda: {"ssid": "Home", "ip": "192.0.2.10"})
+    monkeypatch.setattr(sentinel, "load_user_config", lambda: {"db_retention_days": 0})
+    monkeypatch.setattr(sentinel, "identify_devices", lambda meta, ip: None)
+    monkeypatch.setattr(sentinel, "add_dhcp_fingerprints", lambda meta, dhcp: None)
+    monkeypatch.setattr(sentinel, "save_report", lambda *a, **k: None)
+    monkeypatch.setattr(sentinel, "display_results_table", lambda *a, **k: None)
+
+    # Seed baseline scan with one safe host; cycle 1 repeats it identically
+    # (should NOT alert in daemon mode), cycle 2 adds a new host (MUST alert).
+    db.save_scan("Home", "20260601_050000", {"192.0.2.20": ["Shield intact"]})
+
+    sweeps = iter([
+        {"192.0.2.20": {"hostname": "box", "mac": None, "vendor": None}},
+        {
+            "192.0.2.20": {"hostname": "box", "mac": None, "vendor": None},
+            "192.0.2.30": {"hostname": "new-phone", "mac": None, "vendor": None},
+        },
+    ])
+    scans = iter([
+        {"192.0.2.20": ["Shield intact"]},
+        {"192.0.2.20": ["Shield intact"], "192.0.2.30": ["80/tcp open http"]},
+    ])
+    monkeypatch.setattr(sentinel, "ping_sweep", lambda ip, ex: next(sweeps))
+    monkeypatch.setattr(sentinel, "deep_scan", lambda ips: next(scans))
+
+    alerts = []
+    monkeypatch.setattr(sentinel, "send_alert", lambda **kw: alerts.append(kw))
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            clock[0] = t0 + timedelta(hours=sentinel.RESCAN_HOURS + 1)
+            return None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sentinel.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        sentinel._run_sentinel_loop(interactive=False, auto_cut=False, jobs=_fake_jobs(), dhcp=None)
+
+    assert len(alerts) == 1
+    assert "+1 new" in alerts[0]["local_msg"]
+    assert "192.0.2.30" in alerts[0]["telegram_msg"]
+    assert "new-phone" in alerts[0]["telegram_msg"]

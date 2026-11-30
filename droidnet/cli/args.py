@@ -193,9 +193,13 @@ def _run_deauth(target: str, bssid: str, iface: str,
 
 def _run_db_purge(days: int) -> None:
     from droidnet.core.database import init_db, purge_old_scans
+    from droidnet.modules.cve_watcher import prune_nvd_cache
     init_db()
     deleted = purge_old_scans(days)
+    pruned_cache = prune_nvd_cache()
     rprint(f"[green][+][/green] Purged {deleted} scans older than {days} days.")
+    if pruned_cache:
+        rprint(f"[dim][*] Removed {pruned_cache} stale NVD cache file(s).[/dim]")
 
 
 def _legacy_warn(flag: str, replacement: str) -> None:

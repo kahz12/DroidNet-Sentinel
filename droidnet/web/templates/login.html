@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sentinel · Sign in</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="login-page">
+    <form class="login-card" method="POST" action="{{ url_for('login') }}">
+        <div class="login-head">
+            <div class="logo">S</div>
+            <h1>Sentinel Command Center</h1>
+            <p>Sign in to continue</p>
+        </div>
+
+        {% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+        <input type="hidden" name="next"  value="{{ next_url }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+
+        <label for="u">Username</label>
+        <input id="u" type="text" name="username"
+               autocomplete="username" autofocus>
+
+        <label for="p">Password</label>
+        <input id="p" type="password" name="password"
+               autocomplete="current-password">
+
+        <button class="primary" type="submit">Sign in</button>
+
+        <p class="footnote">Authorised use only.</p>
+    </form>
+</body>
+</html>

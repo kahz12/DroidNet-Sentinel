@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% set active_nav = "guard" %}
+
+{% block title %}Sentinel · Guard log{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Guard journal</h1>
+    <p>Audit trail of every ARP cut, restore, refusal and guardian session
+       recorded by <code>--auto-cut</code>. Purging old scans preserves this log.</p>
+</div>
+
+<section class="summary">
+    <div class="stat info"><div class="label">Events shown</div>
+         <div class="value">{{ events|length }}</div></div>
+    <div class="stat bad"><div class="label">Cuts</div>
+         <div class="value">{{ counts.cut }}</div></div>
+    <div class="stat ok"><div class="label">Restores</div>
+         <div class="value">{{ counts.restore }}</div></div>
+    <div class="stat warn"><div class="label">Refusals</div>
+         <div class="value">{{ counts.refused }}</div></div>
+</section>
+
+<form class="filters" method="get" action="{{ url_for('guard_log_page') }}">
+    <label>Action
+        <select name="action">
+            <option value="">All actions</option>
+            {% for act in actions %}
+            <option value="{{ act }}" {% if act == selected_action %}selected{% endif %}>{{ act }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label>Limit
+        <select name="limit">
+            {% for opt in (50, 100, 250, 500) %}
+            <option value="{{ opt }}" {% if opt == limit %}selected{% endif %}>{{ opt }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <button type="submit">Apply</button>
+    {% if selected_action %}<a class="clear" href="{{ url_for('guard_log_page') }}">Clear filter</a>{% endif %}
+</form>
+
+{% if events %}
+<div class="table-wrap">
+<table class="alerts">
+    <thead>
+        <tr><th>When (UTC)</th><th>Action</th><th>Host</th>
+            <th>Network</th><th>Reason</th></tr>
+    </thead>
+    <tbody>
+    {% for e in events %}
+        <tr class="main">
+            <td class="mono sub">{{ e.ts }}</td>
+            <td><span class="pill {{ action_class.get(e.action, 'r-unknown') }}">{{ e.action }}</span></td>
+            <td class="mono">{{ e.ip or '—' }}</td>
+            <td>{{ e.network or '—' }}</td>
+            <td class="sub">{{ e.reason or '—' }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% elif selected_action %}
+    <div class="empty">
+        <div class="big">No guard events match this filter</div>
+        <a href="{{ url_for('guard_log_page') }}">Show all events</a>
+    </div>
+{% else %}
+    <div class="empty">
+        <div class="big">Guard journal is empty</div>
+        <p>No automatic ARP-cut activity has been recorded yet. Run
+           <code>python main.py daemon --auto-cut</code> (with
+           <code>trusted_ips</code> configured) to enable Guardian mode.</p>
+    </div>
+{% endif %}
+{% endblock %}

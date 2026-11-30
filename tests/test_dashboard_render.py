@@ -66,8 +66,18 @@ def test_unknown_host_is_not_styled_as_healthy(html):
     assert _host_classes(html, CRITICAL_IP) == {"host", "vuln"}
 
 
+def _stylesheet(client, page_html: str) -> str:
+    """Fetch the linked stylesheet from *page_html* via Flask's test client."""
+    m = re.search(r'<link rel="stylesheet" href="([^"]+)"', page_html)
+    assert m, "page does not link a stylesheet"
+    resp = client.get(m.group(1))
+    assert resp.status_code == 200
+    return resp.get_data(as_text=True)
+
+
 def test_unknown_host_has_own_border_style(html):
-    assert re.search(r"\.host\.unknown\s*\{[^}]*border-left", html)
+    css = _stylesheet(dash.app.test_client(), html)
+    assert re.search(r"\.host\.unknown\s*\{[^}]*border-left", css)
 
 
 def test_unknown_badge_is_distinct_from_medium(html):
@@ -78,32 +88,31 @@ def test_unknown_badge_is_distinct_from_medium(html):
 def test_unknown_port_lines_render_as_block_lines(html):
     assert '<span class="unknown-line">? Error: timeout</span>' in html
     assert '<span class="unknown-line">? Error: host unreachable</span>' in html
-    assert re.search(r"\.ports \.unknown-line\s*\{[^}]*display:\s*block", html)
+    css = _stylesheet(dash.app.test_client(), html)
+    assert re.search(r"\.ports \.unknown-line\s*\{[^}]*display:\s*block", css)
 
 
-@pytest.mark.parametrize("path", ["/", "/help", "/alerts"])
+@pytest.mark.parametrize("path", ["/", "/help", "/alerts", "/guard-log"])
 def test_every_risk_class_used_is_styled(path):
-    # Each page carries its own <style>; a class used without a rule renders
-    # as plain uncoloured text, so every r-* class a page uses must be defined
-    # in that page (the risk colours live in the shared CSS for this reason).
-    # One alert per severity, so the alert pill and badge classes are in use.
+    # Every page links /static/style.css; every r-* class rendered in HTML
+    # must have a colour rule defined in that stylesheet.
     for i, severity in enumerate(("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")):
         db.save_cve_alert(cve_id=f"CVE-2026-{i:04}", severity=severity, score=None,
                           service="svc 1.0", ip=f"192.0.2.{i + 1}", summary="s",
                           impact=None, network="lab")
     db.save_scan("lab", "20261109_120000", {"192.0.2.1": ["80/tcp open http"]})
+    db.record_guard_event("cut", ip="192.0.2.99", network="lab", reason="not in trusted_ips")
     client = dash.app.test_client()
     with client.session_transaction() as sess:
         sess["authenticated"] = True
     resp = client.get(path)
-    # An error page uses no r-* classes and would pass vacuously.
     assert resp.status_code == 200
     page = resp.get_data(as_text=True)
-    assert "r-unknown" in page
+    css = _stylesheet(client, page)
     for cls in ("r-critical", "r-high", "r-medium", "r-low", "r-minimal", "r-unknown"):
         if re.search(r'class="[^"]*\b' + cls + r'\b', page):
-            assert re.search(r"(?m)^\s*\." + cls + r"\s*\{[^}]*color:", page), \
-                f"{path} uses .{cls} but defines no colour for it"
+            assert re.search(r"(?m)^\s*\." + cls + r"\s*\{[^}]*color:", css), \
+                f"{path} uses .{cls} but stylesheet defines no colour for it"
 
 
 def test_legend_explains_unknown(html):
@@ -111,3 +120,41 @@ def test_legend_explains_unknown(html):
     assert legend, "legend not rendered"
     assert 'class="dot r-unknown"' in legend.group(1)
     assert "Unknown" in legend.group(1)
+
+
+def test_host_card_renders_and_escapes_device_metadata(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "meta_render.db")
+    db.init_db()
+    targets = {
+        "192.0.2.10": ["80/tcp open http"],
+        "192.0.2.11": ["Shield intact"],
+    }
+    metadata = {
+        "192.0.2.10": {
+            "hostname": "<script>alert(1)</script>",
+            "mac": "02:AA:BB:CC:DD:EE",
+            "os": "Android 14",
+        },
+        "192.0.2.11": {
+            "hostname": "speaker.lan",
+            "model": "Google Nest Mini",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        },
+    }
+    db.save_scan("home", "20261129_120000", targets, metadata)
+
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    page = client.get("/").get_data(as_text=True)
+
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "Randomized MAC" in page
+    assert "Android 14" in page
+    assert "speaker.lan" in page
+    assert "Google Nest Mini" in page
+    assert "AA:BB:CC:DD:EE:FF" in page
+
+    api = client.get("/api/reports").json
+    assert api[0]["metadata"]["192.0.2.11"]["model"] == "Google Nest Mini"

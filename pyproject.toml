@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "droidnet-sentinel"
+dynamic = ["version"]
+description = "Wi-Fi network auditor for Android (Termux) and Linux"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31,<3",
+    "rich>=13.7,<16",
+    "flask>=3.0,<4",
+]
+
+[project.optional-dependencies]
+# Active network modules: Deauther, and Spoofer fallback when arpspoof (dsniff)
+# is absent. Kept optional so lightweight / non-root Termux installs stay lean.
+active = [
+    "scapy>=2.5,<3",
+]
+dev = [
+    "scapy>=2.5,<3",
+    "pytest>=8,<10",
+    "ruff>=0.12,<1",
+    "vulture>=2.14,<3",
+]
+
+[project.scripts]
+droidnet = "droidnet.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "droidnet.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["droidnet*"]
+
+[tool.setuptools.package-data]
+"droidnet.web" = ["templates/*.html", "static/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+
+[tool.vulture]
+paths = ["droidnet", "main.py"]
+min_confidence = 80

@@ -5,6 +5,7 @@ from droidnet.platform.utils import (
     has_command,
     get_available_tools,
     get_default_iface,
+    get_local_subnet,
     get_wifi_info,
     send_notification,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "has_command",
     "get_available_tools",
     "get_default_iface",
+    "get_local_subnet",
     "get_wifi_info",
     "send_notification",
 ]

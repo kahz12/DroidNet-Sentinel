@@ -15,13 +15,14 @@ from droidnet import config
 from droidnet.core import env
 
 
-def _probe(monkeypatch, *, is_root=False, monitor=False, **tools):
+def _probe(monkeypatch, *, is_root=False, monitor=False, scapy=False, **tools):
     """Render display_capabilities() for a host with *tools*; return its text."""
     rec = Console(file=io.StringIO(), record=True, width=200, color_system=None)
     monkeypatch.setattr(env, "console", rec)
     env.display_capabilities({
         "platform_name": "Linux", "is_termux": False, "is_root": is_root,
         "raw_sockets_enabled": is_root, "monitor_mode_capable": monitor,
+        "scapy_available": scapy,
         "default_iface": "wlan0", "tools": {"nmap": True, **tools},
     })
     return rec.export_text()
@@ -48,12 +49,47 @@ def test_hunter_with_searchsploit_needs_no_note(monkeypatch):
     assert line == "+ Hunter (Exploit lookup)"
 
 
+def test_sentinel_requires_nmap_and_cve_watcher_is_listed(monkeypatch):
+    assert _module_line(_probe(monkeypatch, nmap=False), "Sentinel") == (
+        "x Sentinel (Network scan) (Requires nmap)"
+    )
+    assert _module_line(_probe(monkeypatch, nmap=True), "Sentinel") == (
+        "+ Sentinel (Network scan)"
+    )
+    assert _module_line(_probe(monkeypatch), "CVE Watcher") == (
+        "+ CVE Watcher (NVD lookup)"
+    )
+
+
+def test_spoofer_reports_scapy_fallback_as_degraded(monkeypatch):
+    line = _module_line(_probe(monkeypatch, is_root=True, arpspoof=False, scapy=True), "Spoofer")
+    assert line == "~ Spoofer (ARP MitM) (no arpspoof: Scapy fallback)"
+
+    # With scapy installed but without root, only root is missing.
+    line_nonroot = _module_line(
+        _probe(monkeypatch, is_root=False, arpspoof=False, scapy=True), "Spoofer"
+    )
+    assert line_nonroot == "x Spoofer (ARP MitM) (Requires root)"
+
+
+def test_deauther_requires_scapy_in_addition_to_monitor_mode(monkeypatch):
+    no_scapy = _module_line(
+        _probe(monkeypatch, is_root=True, monitor=True, iw=True, scapy=False), "Deauther"
+    )
+    assert no_scapy == "x Deauther (802.11 DoS) (Requires scapy)"
+
+    ready = _module_line(
+        _probe(monkeypatch, is_root=True, monitor=True, iw=True, scapy=True), "Deauther"
+    )
+    assert ready == "+ Deauther (802.11 DoS)"
+
+
 @pytest.mark.parametrize("name, note", [
-    ("Spoofer", "Requires root + arpspoof"),
-    ("Deauther", "Requires root + iw + monitor mode"),
+    ("Spoofer", "Requires root + arpspoof (or scapy)"),
+    ("Deauther", "Requires root + iw + scapy + monitor mode"),
 ])
 def test_modules_that_cannot_run_are_still_marked_missing(monkeypatch, name, note):
-    line = _module_line(_probe(monkeypatch, searchsploit=False, arpspoof=False), name)
+    line = _module_line(_probe(monkeypatch, searchsploit=False, arpspoof=False, scapy=False), name)
     assert line.startswith(f"x {name}") and note in line
 
 
@@ -64,7 +100,7 @@ def test_modules_that_cannot_run_are_still_marked_missing(monkeypatch, name, not
     ({"iw": True},        "Deauther", "(Requires root + monitor mode)"),
 ])
 def test_notes_list_only_the_missing_requirements(monkeypatch, tools, name, note):
-    line = _module_line(_probe(monkeypatch, searchsploit=False, **tools), name)
+    line = _module_line(_probe(monkeypatch, searchsploit=False, scapy=True, **tools), name)
     assert line.endswith(note)
 
 

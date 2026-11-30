@@ -225,6 +225,43 @@ def test_get_default_gateway_returns_none_without_route_or_ipv4(monkeypatch):
     assert utils.get_default_gateway("fe80::1") is None
 
 
+@pytest.mark.parametrize("stdout, ip, expected", [
+    ("2: wlan0    inet 192.168.10.42/23 brd 192.168.11.255 scope global wlan0\n",
+     "192.168.10.42", "192.168.10.0/23"),
+    ("2: eth0     inet 10.5.0.19/28 brd 10.5.0.31 scope global eth0\n",
+     "10.5.0.19", "10.5.0.16/28"),
+    ("2: wlan0    inet 172.16.4.10/22 scope global wlan0\n",
+     "172.16.4.10", "172.16.4.0/22"),
+    # Wider than /22 is capped to /24 so host discovery stays fast and bounded.
+    ("2: wlan0    inet 10.20.4.55/16 scope global wlan0\n",
+     "10.20.4.55", "10.20.4.0/24"),
+    # /32 point-to-point falls back to /24.
+    ("3: tun0     inet 10.9.0.2/32 scope global tun0\n",
+     "10.9.0.2", "10.9.0.0/24"),
+    # IP not found in output falls back to /24.
+    ("2: wlan0    inet 192.168.1.5/24 scope global wlan0\n",
+     "192.0.2.10", "192.0.2.0/24"),
+])
+def test_get_local_subnet_reads_real_cidr_with_safe_cap(monkeypatch, stdout, ip, expected):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=stdout)
+
+    monkeypatch.setattr(utils.subprocess, "run", fake_run)
+    assert utils.get_local_subnet(ip) == expected
+    assert calls == [["ip", "-o", "-f", "inet", "addr", "show"]]
+
+
+def test_get_local_subnet_falls_back_on_error(monkeypatch):
+    def fail(*a, **k):
+        raise FileNotFoundError("ip")
+
+    monkeypatch.setattr(utils.subprocess, "run", fail)
+    assert utils.get_local_subnet("192.0.2.42") == "192.0.2.0/24"
+
+
 # ── Local IP & Wi-Fi readers ───────────────────────────────────────
 
 def test_get_local_ip_prefers_ip_route_src(monkeypatch):

@@ -139,3 +139,22 @@ def test_startup_banner_quiet_on_normal_credentials(monkeypatch, capsys):
     monkeypatch.setattr(dash, "_GENERATED_PASS", False)
     dash._print_startup_banner()
     assert "UTF-8" not in capsys.readouterr().out
+
+
+def test_credentials_are_lazy_and_only_persisted_on_first_use(cred_paths, monkeypatch):
+    _, cred_file = cred_paths
+    monkeypatch.delenv("SENTINEL_PASS", raising=False)
+    monkeypatch.setattr(dash, "_PASS", None)
+    monkeypatch.setattr(dash, "_GENERATED_PASS", False)
+    monkeypatch.setattr(dash, "_PASS_PERSISTED", False)
+
+    # Creating the Flask app must not touch ~/.sentinel/credentials.
+    dash.create_app()
+    assert not cred_file.exists()
+
+    # First credential check resolves and persists the password with mode 0600.
+    user, pwd = dash._ensure_credentials()
+    assert user and pwd
+    assert cred_file.exists()
+    assert cred_file.read_text() == pwd
+    assert (cred_file.stat().st_mode & 0o777) == 0o600
