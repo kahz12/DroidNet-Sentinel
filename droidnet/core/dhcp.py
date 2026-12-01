@@ -177,7 +177,8 @@ def os_hint(request: DhcpRequest) -> str | None:
             # "dhcpcd-9.4.1:Linux-6.1.21-v8+:aarch64:Raspberry Pi"
             fields = vendor.split(":")
             system = fields[1].split("-")[0] if len(fields) > 1 and fields[1] else "Linux"
-            return clean_text(f"{system} ({fields[3]})") if len(fields) > 3 else system
+            board = fields[3].strip() if len(fields) > 3 else ""
+            return clean_text(f"{system} ({board})") if board else system
         if lowered.startswith("udhcp"):
             return "Embedded Linux"
         return vendor                          # already cleaned; often names the maker
@@ -258,6 +259,8 @@ class DhcpListener:
 
     def start(self) -> bool:
         """Start listening; False when port 67 cannot be bound (no root, or in use)."""
+        if self.running:
+            return True
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         except OSError as exc:

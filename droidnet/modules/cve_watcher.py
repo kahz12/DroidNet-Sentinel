@@ -46,17 +46,13 @@ from droidnet.core.logger import get_logger
 from droidnet.core.markup import esc
 from droidnet.core.notifier import escape_html, send_alert
 from droidnet.modules.cpe_catalog import (
-    _NMAP_ROLE_SUFFIXES as _NMAP_ROLE_SUFFIXES,
     _description_name as _description_name,
-    _lookup_vendor_products as _lookup_vendor_products,
-    build_cpe_name as build_cpe_name,
     build_cpe_names as build_cpe_names,
     build_search_keywords as build_search_keywords,
     parse_service_info as parse_service_info,
 )
 from droidnet.modules.cve_matcher import (
     _keyword_candidates as _keyword_candidates,
-    _version_key as _version_key,
     generate_impact_summary as generate_impact_summary,
 )
 
@@ -417,6 +413,7 @@ _SEVERITY_ICONS = {
     "HIGH":     "[red]HIGH[/red]",
     "MEDIUM":   "[yellow]MEDIUM[/yellow]",
     "LOW":      "[green]LOW[/green]",
+    "NONE":     "[dim]NONE[/dim]",
     "UNKNOWN":  "[dim]UNKNOWN[/dim]",
 }
 
@@ -427,6 +424,7 @@ _SEVERITY_EMOJI = {
     "HIGH":     "\U0001f7e0",
     "MEDIUM":   "\U0001f7e1",
     "LOW":      "\U0001f7e2",
+    "NONE":     "\u26aa",
     "UNKNOWN":  "\u26aa",
 }
 
@@ -462,7 +460,7 @@ def display_cve_table(matches: list[dict], complete: bool = True) -> None:
 
     for m in matches:
         sev_display = _SEVERITY_ICONS.get(m["severity"], esc(m["severity"]))
-        score_str = f"{m['score']:.1f}" if m["score"] else "—"
+        score_str = f"{m['score']:.1f}" if m["score"] is not None else "—"
         ips_str = ", ".join(m["ips"][:3])
         if len(m["ips"]) > 3:
             ips_str += f" +{len(m['ips']) - 3}"
@@ -521,7 +519,7 @@ def _build_telegram_report(matches: list[dict], network: str) -> str:
 
     for m in matches[:5]:
         emoji = _SEVERITY_EMOJI.get(m["severity"], "\u26aa")
-        score_str = f"{m['score']:.1f}" if m["score"] else "?"
+        score_str = f"{m['score']:.1f}" if m["score"] is not None else "?"
         kind = "candidate" if m.get("match_type") == "candidate" else "CPE match"
         lines.append(
             f"{emoji} <code>{escape_html(m['cve_id'])}</code> — "
@@ -621,8 +619,12 @@ def run_cve_watcher(
             continue
 
         name = _description_name(kw["product"])
+        # When CPE queries already covered all-time analysed CVEs, only recent
+        # unanalysed disclosures can add candidates; bounding keywordSearch to
+        # 120 days avoids paginating decades of history that get discarded.
+        desc_days_back = 120 if (days_back is None and cpe_names) else days_back
         rprint(f"[bold cyan][\u2026][/bold cyan] Searching NVD descriptions: [yellow]{esc(name)}[/yellow]")
-        described = query_nvd(name, days_back=days_back)
+        described = query_nvd(name, days_back=desc_days_back)
         if described is None:
             all_matches.failed_queries.append(kw["keyword"])
             described = []
@@ -665,8 +667,8 @@ def run_cve_watcher(
             if isinstance(scan_id, int):
                 refresh_scan_host_risks(scan_id)
 
-    severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
-    all_matches.sort(key=lambda m: (severity_order.get(m["severity"], 5), -(m["score"] or 0)))
+    severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "NONE": 4, "UNKNOWN": 5}
+    all_matches.sort(key=lambda m: (severity_order.get(m["severity"], 6), -(m["score"] or 0)))
 
     display_cve_table(all_matches, complete=all_matches.complete)
     if not all_matches.complete:
@@ -704,7 +706,6 @@ def run_cve_watcher(
 
 __all__ = [
     "CVEWatchResult",
-    "build_cpe_name",
     "build_cpe_names",
     "build_search_keywords",
     "display_alerts_history",

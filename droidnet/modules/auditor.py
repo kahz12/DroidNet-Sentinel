@@ -16,6 +16,7 @@ from rich.text import Text
 
 from droidnet.core.database import (
     get_all_scans,
+    get_scan_diff,
     init_db,
     refresh_scan_host_risks,
 )
@@ -99,7 +100,7 @@ def run_full_audit(
     prev_id = before[0]["id"] if before else 0
 
     rprint(f"\n[bold cyan][2/5] Network discovery & service scan (profile: {esc(profile)})...[/bold cyan]")
-    run_sentinel(
+    returned_scan_id = run_sentinel(
         interactive=True,
         auto_cut=False,
         profile=profile,
@@ -107,8 +108,11 @@ def run_full_audit(
         allow_public=allow_public,
     )
 
-    after = get_all_scans(limit=1)
-    scan = after[0] if (after and after[0]["id"] > prev_id) else None
+    if isinstance(returned_scan_id, int):
+        scan = get_scan_diff(returned_scan_id) or None
+    else:
+        after = get_all_scans(limit=1)
+        scan = after[0] if (after and after[0]["id"] > prev_id) else None
     if scan is None:
         rprint("[yellow][-] No new scan was saved; skipping CVE, Hunter and report export.[/yellow]")
         return {

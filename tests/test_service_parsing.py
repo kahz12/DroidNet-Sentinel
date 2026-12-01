@@ -2,7 +2,7 @@
 
 from droidnet.modules.cve_watcher import (
     parse_service_info,
-    build_cpe_name,
+    build_cpe_names,
 )
 from droidnet.modules.hunter import clean_service_name
 
@@ -55,18 +55,29 @@ def test_clean_returns_none_for_short_line():
     assert clean_service_name("80/tcp open http") is None
 
 
-# ── build_cpe_name ───────────────────────────────────────────────
+# ── build_cpe_names & nested parentheses ─────────────────────────
+
+def test_parse_nested_parens_without_version():
+    info = parse_service_info("80/tcp open http Apache httpd ((Ubuntu))")
+    assert info == {
+        "port":    "80/tcp",
+        "proto":   "http",
+        "product": "Apache httpd",
+        "version": "",
+        "raw":     "Apache httpd",
+    }
+
 
 def test_build_cpe_apache_known():
-    cpe = build_cpe_name("Apache httpd", "2.4.29")
-    assert cpe is not None
-    assert cpe.startswith("cpe:2.3:a:apache:")
-    assert "2.4.29" in cpe
+    cpes = build_cpe_names("Apache httpd", "2.4.29")
+    assert len(cpes) == 1
+    assert cpes[0].startswith("cpe:2.3:a:apache:")
+    assert "2.4.29" in cpes[0]
 
 
-def test_build_cpe_unknown_product_returns_none():
-    assert build_cpe_name("FooBar Custom Server", "1.0") is None
+def test_build_cpe_unknown_product_returns_empty():
+    assert build_cpe_names("FooBar Custom Server", "1.0") == []
 
 
-def test_build_cpe_no_version_returns_none():
-    assert build_cpe_name("Apache httpd", "") is None
+def test_build_cpe_no_version_returns_empty():
+    assert build_cpe_names("Apache httpd", "") == []

@@ -226,3 +226,41 @@ def test_audit_reports_validation_errors_cleanly(out, monkeypatch):
     )
     assert dispatch("audit", "--target", "8.8.8.8") is True
     assert "[✗] Non-private target rejected" in out()
+
+
+def test_deauth_reports_validation_errors_cleanly(calls, out, monkeypatch):
+    monkeypatch.setattr(
+        deauther,
+        "deauth_target",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("count must be >= 0")),
+    )
+    assert dispatch("deauth", MAC, BSSID, "--iface", "mon0", "--count", "-1") is True
+    assert "[✗] count must be >= 0" in out()
+
+
+def test_db_purge_zero_days_reports_retention_disabled(calls, out):
+    assert dispatch("db", "purge", "--days", "0") is True
+    assert calls == []
+    assert "Retention disabled (days <= 0); no scans purged." in out()
+
+
+@pytest.mark.parametrize("argv, expected_probe", [
+    (["reports"],        False),
+    (["guard-log"],      False),
+    (["export"],         False),
+    (["db", "purge"],    False),
+    (["--reports"],      False),
+    (["scan"],           True),
+    ([],                 True),
+])
+def test_main_skips_environment_probe_for_lightweight_commands(
+        monkeypatch, argv, expected_probe):
+    import droidnet.cli as cli_pkg
+
+    probes = []
+    monkeypatch.setattr(sys, "argv", ["main.py", *argv])
+    monkeypatch.setattr(cli, "_log_configure", lambda **kw: None)
+    monkeypatch.setattr(cli_pkg, "print_banner", lambda *, probe=True: probes.append(probe))
+    monkeypatch.setattr(cli_pkg, "handle_args", lambda _args: True)
+    cli_pkg.main()
+    assert probes == [expected_probe]

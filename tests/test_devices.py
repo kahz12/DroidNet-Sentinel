@@ -579,3 +579,10 @@ def test_model_wins_the_device_column(monkeypatch):
     })
     assert "iPhone15,2" in text and "Mac[/x]" in text
     assert "Randomized MAC" not in text and "Apple" not in text
+
+
+def test_reverse_lookup_and_mdns_skip_non_ipv4_entries():
+    with FakeDNS({"192.0.2.5": "iphone.lan"}) as dns:
+        names = reverse_lookup(["fe80::1", "192.0.2.5"], "127.0.0.1", timeout=2, port=dns.port)
+    assert names == {"192.0.2.5": "iphone.lan"}
+    assert devices.mdns_probe(["fe80::1"], timeout=0.1) == {}

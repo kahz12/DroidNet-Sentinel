@@ -360,3 +360,55 @@ def test_run_full_audit_handles_sentinel_saving_no_scan(monkeypatch):
     summary = auditor.run_full_audit()
     assert summary["scan_id"] is None
     assert summary["exported_files"] == []
+
+
+def test_collect_audit_bundle_scopes_alerts_to_scanned_hosts_and_sorts_ips_numerically():
+    db.init_db()
+    scan_id = db.save_scan(
+        "HomeLab",
+        "20261130_100000",
+        {"192.168.1.10": ["22/tcp open ssh"], "192.168.1.2": ["22/tcp open ssh"]},
+    )
+    # Alert on a host NOT in this scan must not leak into this scan's report.
+    db.save_cve_alert(
+        cve_id="CVE-2025-1111", severity="CRITICAL", score=9.8, service="ssh",
+        ip="192.168.1.99", summary="stale host", impact="x", network="HomeLab", match_type="cpe",
+    )
+    db.save_exploit_alert(
+        edb_id="99999", title="stale exploit", path="https://www.exploit-db.com/exploits/99999",
+        date_published="2025-01-01", service="ssh", ip="192.168.1.99", network="HomeLab",
+    )
+    bundle = exporter.collect_audit_bundle(scan_id=scan_id)
+    assert bundle["cves"] == []
+    assert bundle["exploits"] == []
+    ordered_ips = [ip for ip, *_ in exporter._sorted_hosts(bundle["scan"])]
+    assert ordered_ips == ["192.168.1.2", "192.168.1.10"]
+
+
+def test_md_cell_escapes_backticks_and_raw_html():
+    escaped = exporter._md_cell("`evil` <script>x</script> | cell")
+    assert "\\`evil\\`" in escaped
+    assert "<script>" not in escaped and "&lt;script&gt;" in escaped
+    assert "\\|" in escaped
+
+
+def test_run_full_audit_uses_returned_scan_id_even_if_another_scan_arrives(monkeypatch, tmp_path):
+    db.init_db()
+
+    def fake_sentinel(**kwargs):
+        own_id = db.save_scan("OwnNet", "20261130_110000", {"10.0.0.1": ["Shield intact"]})
+        # Simulate a concurrent daemon saving a scan right after ours.
+        db.save_scan("DaemonNet", "20261130_110001", {"10.0.0.2": ["Shield intact"]})
+        return own_id
+
+    monkeypatch.setattr(auditor, "run_wifi_recon", lambda: [])
+    monkeypatch.setattr(auditor, "run_sentinel", fake_sentinel)
+    monkeypatch.setattr(
+        auditor, "export_audit_report",
+        lambda fmt="both", scan_id=None: exporter.export_audit_report(
+            fmt=fmt, output_dir=tmp_path, scan_id=scan_id
+        ),
+    )
+
+    summary = auditor.run_full_audit(profile="quick", export_format="md")
+    assert summary["network"] == "OwnNet"

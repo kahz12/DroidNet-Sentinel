@@ -55,6 +55,10 @@ def _searchsploit_path() -> str | None:
 # Query cache to avoid N identical lookups when the same service appears on
 # N hosts. Lives for the duration of the module run.
 _EXPLOIT_CACHE: dict[str, list[dict]] = {}
+_EXPLOIT_SOURCES: dict[str, str] = {}
+
+_LUCENE_SPECIAL = re.compile(r'([+\-&|!(){}\[\]^"~*?:\\/])')
+_LUCENE_BOOL_OP = re.compile(r"\b(?:AND|OR|NOT)\b")
 
 
 def clean_service_name(raw_service: str) -> str | None:
@@ -75,11 +79,16 @@ def clean_service_name(raw_service: str) -> str | None:
 
 def _hunt_exploits_local(query: str) -> list[dict] | None:
     """Query the local searchsploit binary. Returns a list of exploit dicts."""
+    cleaned = query.strip()
+    if not cleaned or cleaned.startswith("-"):
+        # Reject leading '-' so a crafted LAN banner cannot inject searchsploit flags.
+        return []
     try:
         proc = subprocess.run(
-            ["searchsploit", query, "--disable-colour", "-j"],
+            ["searchsploit", "--disable-colour", "-j", cleaned],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
             timeout=30,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
@@ -109,6 +118,12 @@ def _redact(text: str, secret: str) -> str:
     return text.replace(secret, "<redacted>") if secret else text
 
 
+def _escape_lucene(query: str) -> str:
+    """Escape Lucene syntax characters and boolean operators from untrusted banners."""
+    escaped = _LUCENE_SPECIAL.sub(r"\\\1", query)
+    return _LUCENE_BOOL_OP.sub(lambda m: m.group(0).lower(), escaped)
+
+
 def _hunt_exploits_vulners(query: str, api_key: str) -> list[dict] | None:
     """
     Search Vulners' copy of Exploit-DB with an API key.
@@ -124,10 +139,11 @@ def _hunt_exploits_vulners(query: str, api_key: str) -> list[dict] | None:
                f"{esc(_redact(str(reason), api_key))}[/yellow]")
 
     http_post = _SESSION.post if requests.post is _ORIG_REQUESTS_POST else requests.post
+    safe_query = _escape_lucene(query)
     try:
         resp = http_post(
             _VULNERS_URL,
-            json={"query": f"type:exploitdb AND {query}", "size": 10},
+            json={"query": f"type:exploitdb AND ({safe_query})", "size": 10},
             headers={"X-Api-Key": api_key, "User-Agent": "DroidNet-Sentinel"},
             timeout=15,
         )
@@ -172,13 +188,18 @@ def hunt_exploits(query: str) -> list[dict] | None:
         return _EXPLOIT_CACHE[query]
 
     if _searchsploit_path():
+        source_used = "searchsploit"
         results = _hunt_exploits_local(query)
     else:
         results = None
+        source_used = "exploitdb"
         if config.VULNERS_API_KEY:
             results = _hunt_exploits_vulners(query, config.VULNERS_API_KEY)
+            if results is not None:
+                source_used = "vulners"
         if results is None:
             results = exploitdb.search(query)
+            source_used = "exploitdb"
 
     if results is None:
         return None  # Transient failures must be retried, never cached.
@@ -186,6 +207,7 @@ def hunt_exploits(query: str) -> list[dict] | None:
     results.sort(key=lambda ex: ex.get("Date_Published") or "", reverse=True)
 
     _EXPLOIT_CACHE[query] = results
+    _EXPLOIT_SOURCES[query] = source_used
     return results
 
 
@@ -222,6 +244,7 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
     ``exploit_alerts``, refreshes composite host risks, and renders tables.
     """
     _EXPLOIT_CACHE.clear()
+    _EXPLOIT_SOURCES.clear()
     rprint("[bold red][☠][/bold red] Starting DroidNet Hunter module...")
 
     if not _searchsploit_path():
@@ -238,7 +261,7 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
 
     network = scan["network"]
     scan_id = scan.get("id")
-    source_label = _active_source_label()
+    default_source = _active_source_label()
 
     rprint(f"[*] Analysing scan from [bold white]{esc(network)}[/bold white] "
            f"(ID: {scan_id}, {esc(scan.get('scan_time', ''))})")
@@ -275,6 +298,7 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
                 if len(exploits) > 5:
                     rprint(f"  [dim]... and {len(exploits) - 5} more exploits hidden.[/dim]")
 
+                actual_source = _EXPLOIT_SOURCES.get(query, default_source)
                 for ex in exploits:
                     persisted.append({
                         "edb_id":         _extract_edb_id(ex),
@@ -284,7 +308,7 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
                         "service":        query,
                         "ip":             ip,
                         "network":        network,
-                        "source":         source_label,
+                        "source":         actual_source,
                     })
             elif exploits is None:
                 rprint("[yellow]Exploit lookup failed; result unknown.[/yellow]")

@@ -463,3 +463,57 @@ def test_poison_skips_terminate_for_already_exited_processes(monkeypatch):
         proc.terminate.assert_not_called()
         proc.wait.assert_not_called()
         proc.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("victim,gateway,iface", [
+    ("--bad", GATEWAY_IP, IFACE),
+    (VICTIM_IP, "not-an-ip", IFACE),
+    (VICTIM_IP, GATEWAY_IP, "-i"),
+    (VICTIM_IP, GATEWAY_IP, "../eth0"),
+])
+def test_poison_rejects_malformed_ips_and_interfaces(output, warnings, victim, gateway, iface):
+    # Autouse forbids resolve_command, Popen, and Scapy; none may run.
+    spoofer.poison(victim, gateway, iface)
+    assert "Invalid" in output.export_text()
+    assert any("ARP poison rejected" in w for w in warnings)
+
+
+def test_poison_arpspoof_emits_start_and_stop_audit_logs(monkeypatch, output):
+    infos = []
+    monkeypatch.setattr(spoofer.log, "info", lambda msg, *a: infos.append(msg % a if a else msg))
+    monkeypatch.setattr(spoofer, "resolve_command", lambda _cmd: "/usr/sbin/arpspoof")
+    procs = [Mock(), Mock()]
+    for p in procs:
+        p.poll.return_value = None
+    it = iter(procs)
+    monkeypatch.setattr(spoofer.subprocess, "Popen", lambda *a, **k: next(it))
+    stop = Event()
+    monkeypatch.setattr(stop, "wait", lambda _t=None: True)
+
+    spoofer.poison(VICTIM_IP, GATEWAY_IP, IFACE, stop_event=stop)
+
+    assert any("ARP poison started backend=arpspoof" in m and VICTIM_IP in m for m in infos)
+    assert any("ARP poison stopped backend=arpspoof" in m and VICTIM_IP in m for m in infos)
+
+
+def test_poison_scapy_emits_start_and_stop_audit_logs(monkeypatch, output):
+    pytest.importorskip("scapy.all")
+    infos = []
+    monkeypatch.setattr(spoofer.log, "info", lambda msg, *a: infos.append(msg % a if a else msg))
+    macs = {VICTIM_IP: VICTIM_MAC, GATEWAY_IP: GATEWAY_MAC}
+    monkeypatch.setattr(spoofer, "_resolve_mac", lambda ip, _iface: macs[ip])
+    monkeypatch.setattr(spoofer, "get_if_hwaddr", lambda _iface: OUR_MAC, raising=False)
+    stop = Event()
+    sent = []
+
+    def fake_sendp(frame, **_kw):
+        sent.append(frame)
+        if len(sent) == 2:
+            stop.set()
+
+    monkeypatch.setattr(spoofer, "sendp", fake_sendp, raising=False)
+
+    spoofer._poison_scapy(VICTIM_IP, GATEWAY_IP, IFACE, interval=0, stop_event=stop)
+
+    assert any("ARP poison started backend=scapy" in m and VICTIM_IP in m for m in infos)
+    assert any("ARP poison stopped backend=scapy" in m and "packets=2" in m for m in infos)

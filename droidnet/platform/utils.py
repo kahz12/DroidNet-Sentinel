@@ -99,6 +99,7 @@ def get_available_tools() -> dict[str, bool]:
 
     if is_termux():
         tools["termux-wifi-connectioninfo"] = has_command("termux-wifi-connectioninfo")
+        tools["termux-wifi-scaninfo"]       = has_command("termux-wifi-scaninfo")
         tools["termux-notification"]        = has_command("termux-notification")
     else:
         tools["nmcli"]       = has_command("nmcli")
@@ -156,7 +157,10 @@ def get_default_iface() -> str:
 
     try:
         for iface in os.listdir("/sys/class/net"):
-            if os.path.isdir(f"/sys/class/net/{iface}/wireless"):
+            if (
+                os.path.exists(f"/sys/class/net/{iface}/phy80211")
+                or os.path.isdir(f"/sys/class/net/{iface}/wireless")
+            ):
                 return iface
     except Exception:
         pass
@@ -304,7 +308,7 @@ def _split_nmcli_fields(line: str) -> list[str]:
 def _get_wifi_info_nmcli() -> dict | None:
     try:
         proc = subprocess.run(
-            ["nmcli", "-t", "-f", "active,ssid,bssid", "dev", "wifi"],
+            ["nmcli", "-t", "-f", "active,ssid,bssid", "dev", "wifi", "list", "--rescan", "no"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_COMMAND_TIMEOUT,
             # Force the C locale so the "active" field is always "yes"/"no",
             # not a locale-translated value.

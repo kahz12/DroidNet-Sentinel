@@ -29,6 +29,9 @@ def test_safe_next_allows_same_site_paths(good):
 @pytest.mark.parametrize("bad", [
     "//evil.com",
     "//evil.com/path",
+    r"/\evil.com",
+    r"/foo\bar",
+    "/ok\r\nSet-Cookie: a=b",
     "http://evil.com",
     "https://evil.com/x",
     "javascript:alert(1)",
@@ -39,6 +42,14 @@ def test_safe_next_allows_same_site_paths(good):
 def test_safe_next_rejects_offsite(bad):
     # Anything that could leave the origin collapses to "/".
     assert dash._safe_next(bad) == "/"
+
+
+def test_login_redirect_preserves_query_string():
+    from urllib.parse import parse_qs, urlparse
+    resp = dash.app.test_client().get("/alerts?network=Lab&ip=192.0.2.1")
+    assert resp.status_code == 302
+    params = parse_qs(urlparse(resp.headers["Location"]).query)
+    assert params["next"] == ["/alerts?network=Lab&ip=192.0.2.1"]
 
 
 # ── stale login buckets get swept; limiter still works ─────────────

@@ -238,3 +238,18 @@ def test_exploits_render_on_dashboard_alerts_and_api_with_safe_links(client):
     assert len(api_data) == 2
     assert dash.app.test_client().get("/api/exploits").status_code == 302
 
+
+def test_alerts_page_lists_exploit_only_networks(client):
+    db.save_exploit_alert(
+        edb_id="EDB-49757", title="dnsmasq PoC",
+        path="https://www.exploit-db.com/exploits/49757",
+        date_published="2021-04-12", service="dnsmasq 2.85",
+        ip=ROUTER, network="ExploitOnlyNet", source="exploitdb",
+    )
+    html = page(client, "/alerts")
+    assert "ExploitOnlyNet" in html
+    assert "No CVE alerts yet" not in html
+    filtered_html = page(client, "/alerts", network="ExploitOnlyNet")
+    assert "ExploitOnlyNet" in filtered_html
+    assert "EDB-49757" in filtered_html
+

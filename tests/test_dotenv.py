@@ -14,7 +14,8 @@ import pytest
 from droidnet import load_dotenv
 
 NAMES = ("DN_TEST_PLAIN", "DN_TEST_EXPORTED", "DN_TEST_DOUBLE", "DN_TEST_SINGLE",
-         "DN_TEST_COMMENTED", "DN_TEST_HASH_IN_QUOTES", "DN_TEST_EMPTY", "DN_TEST_PRESET")
+         "DN_TEST_COMMENTED", "DN_TEST_HASH_IN_QUOTES", "DN_TEST_QUOTED_COMMENT",
+         "DN_TEST_EMPTY", "DN_TEST_PRESET")
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +40,7 @@ def test_supported_line_forms(tmp_path):
         "DN_TEST_SINGLE='single quoted'",
         "DN_TEST_COMMENTED=value   # trailing comment",
         'DN_TEST_HASH_IN_QUOTES="a#b"',
+        'DN_TEST_QUOTED_COMMENT="quoted value"  # trailing note',
         "DN_TEST_EMPTY=",
     ]))
     loaded = load_dotenv(path)
@@ -48,9 +50,11 @@ def test_supported_line_forms(tmp_path):
     assert os.environ["DN_TEST_SINGLE"] == "single quoted"
     assert os.environ["DN_TEST_COMMENTED"] == "value"
     assert os.environ["DN_TEST_HASH_IN_QUOTES"] == "a#b"
+    assert os.environ["DN_TEST_QUOTED_COMMENT"] == "quoted value"
     assert os.environ["DN_TEST_EMPTY"] == ""
     assert loaded == ["DN_TEST_PLAIN", "DN_TEST_EXPORTED", "DN_TEST_DOUBLE", "DN_TEST_SINGLE",
-                      "DN_TEST_COMMENTED", "DN_TEST_HASH_IN_QUOTES", "DN_TEST_EMPTY"]
+                      "DN_TEST_COMMENTED", "DN_TEST_HASH_IN_QUOTES", "DN_TEST_QUOTED_COMMENT",
+                      "DN_TEST_EMPTY"]
 
 
 @pytest.mark.parametrize("line", [

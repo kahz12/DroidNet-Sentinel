@@ -277,9 +277,13 @@ def _run_deauth(target: str, bssid: str, iface: str,
     if not check_root():
         rprint("[red][✗] Root privileges required.[/red]")
         return True
+    from droidnet.core.markup import esc
     from droidnet.modules.deauther import deauth_target, BROADCAST
     mac = BROADCAST if target.lower() == "broadcast" else target
-    deauth_target(mac, bssid, iface, count=count, channel=channel)
+    try:
+        deauth_target(mac, bssid, iface, count=count, channel=channel)
+    except ValueError as exc:
+        rprint(f"[red][✗] {esc(exc)}[/red]")
     return True
 
 
@@ -287,9 +291,12 @@ def _run_db_purge(days: int) -> None:
     from droidnet.core.database import init_db, purge_old_scans
     from droidnet.modules.cve_watcher import prune_nvd_cache
     init_db()
-    deleted = purge_old_scans(days)
     pruned_cache = prune_nvd_cache()
-    rprint(f"[green][+][/green] Purged {deleted} scans older than {days} days.")
+    if days <= 0:
+        rprint("[yellow][-] Retention disabled (days <= 0); no scans purged.[/yellow]")
+    else:
+        deleted = purge_old_scans(days)
+        rprint(f"[green][+][/green] Purged {deleted} scans older than {days} days.")
     if pruned_cache:
         rprint(f"[dim][*] Removed {pruned_cache} stale NVD cache file(s).[/dim]")
 

@@ -11,7 +11,7 @@ Fixtures mirror what the live services return:
 """
 import pytest
 
-from droidnet.modules.cve_watcher import _parse_nvd_payload, build_cpe_name
+from droidnet.modules.cve_watcher import _parse_nvd_payload, build_cpe_names
 
 
 def cpe(vendor_product: str, version: str, update: str = "*") -> str:
@@ -34,7 +34,7 @@ def cpe(vendor_product: str, version: str, update: str = "*") -> str:
     ("MariaDB",      "10.3.34", cpe("mariadb:mariadb", "10.3.34")),
 ])
 def test_cpe_version_and_vendor(product, version, expected):
-    assert build_cpe_name(product, version) == expected
+    assert build_cpe_names(product, version) == [expected]
 
 
 # ── real nmap product strings reach the map ─────────────────────────
@@ -64,13 +64,13 @@ def test_cpe_version_and_vendor(product, version, expected):
     ("Eclipse Jetty",          "eclipse:jetty"),
 ])
 def test_nmap_product_strings_map_to_cpe(product, vendor_product):
-    assert build_cpe_name(product, "1.2.3") == cpe(vendor_product, "1.2.3")
+    assert build_cpe_names(product, "1.2.3") == [cpe(vendor_product, "1.2.3")]
 
 
 def test_os_part_cpe_for_router_firmware():
-    assert build_cpe_name("MikroTik RouterOS", "7.14") == (
+    assert build_cpe_names("MikroTik RouterOS", "7.14") == [
         "cpe:2.3:o:mikrotik:routeros:7.14:*:*:*:*:*:*:*"
-    )
+    ]
 
 
 def test_parse_service_info_ignores_nse_suffix():
@@ -97,11 +97,11 @@ def test_parse_service_info_ignores_nse_suffix():
     "MySQL cluster management server",
 ])
 def test_other_products_are_not_mapped(product):
-    assert build_cpe_name(product, "1.2.3") is None
+    assert build_cpe_names(product, "1.2.3") == []
 
 
 def test_missing_version_has_no_cpe():
-    assert build_cpe_name("OpenSSH", "") is None
+    assert build_cpe_names("OpenSSH", "") == []
 
 
 # ── CVSS extraction ─────────────────────────────────────────────────

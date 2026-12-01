@@ -211,17 +211,15 @@ def init_db() -> None:
                 created_at        TEXT    NOT NULL DEFAULT (datetime('now'))
             );
 
-            -- get_guard_events reads `ORDER BY id DESC LIMIT ?`, already served
-            -- by the implicit rowid B-tree (id is an INTEGER PRIMARY KEY alias),
-            -- so a dedicated index only added write cost. Drop any left over
-            -- from an earlier schema.
+            -- Drop obsolete or redundant indexes from earlier schemas:
+            --  * idx_guard_ts: get_guard_events orders by id DESC (rowid B-tree).
+            --  * idx_hosts_scan_ip: duplicates the UNIQUE(scan_id, ip) autoindex.
             DROP INDEX IF EXISTS idx_guard_ts;
+            DROP INDEX IF EXISTS idx_hosts_scan_ip;
 
-            -- Indexes for frequent dashboard queries.
+            -- Indexes for frequent dashboard and audit queries.
             CREATE INDEX IF NOT EXISTS idx_scans_network_id
                 ON scans(network, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_hosts_scan_ip
-                ON hosts(scan_id, ip);
             CREATE INDEX IF NOT EXISTS idx_ports_host
                 ON ports(host_id);
             CREATE INDEX IF NOT EXISTS idx_cve_network_created
@@ -230,17 +228,31 @@ def init_db() -> None:
                 ON exploit_alerts(network, ip);
             CREATE INDEX IF NOT EXISTS idx_wifi_batch_ssid
                 ON wifi_audits(audit_batch, ssid);
+            CREATE INDEX IF NOT EXISTS idx_wifi_ssid_id
+                ON wifi_audits(ssid, id DESC);
         """)
 
         # One-time data migration: rename legacy Spanish risk labels and the
-        # closed-host marker to their English equivalents. Idempotent — the
-        # WHERE clauses only match rows written by older versions.
-        c.execute("UPDATE hosts SET risk = 'MINIMAL'  WHERE risk = 'MÍNIMO'")
-        c.execute("UPDATE hosts SET risk = 'LOW'      WHERE risk = 'BAJO'")
-        c.execute("UPDATE hosts SET risk = 'MEDIUM'   WHERE risk = 'MEDIO'")
-        c.execute("UPDATE hosts SET risk = 'CRITICAL' WHERE risk = 'CRÍTICO'")
-        c.execute("UPDATE ports SET port_entry = 'Shield intact' "
-                  "WHERE port_entry = 'Escudo intacto'")
+        # closed-host marker to their English equivalents. Probe read-only first
+        # so clean databases skip write locks and multi-pass updates on startup.
+        if c.execute(
+            "SELECT 1 FROM hosts WHERE risk IN ('MÍNIMO', 'BAJO', 'MEDIO', 'CRÍTICO') LIMIT 1"
+        ).fetchone():
+            c.execute("""
+                UPDATE hosts SET risk = CASE risk
+                    WHEN 'MÍNIMO'  THEN 'MINIMAL'
+                    WHEN 'BAJO'    THEN 'LOW'
+                    WHEN 'MEDIO'   THEN 'MEDIUM'
+                    WHEN 'CRÍTICO' THEN 'CRITICAL'
+                    ELSE risk
+                END
+                WHERE risk IN ('MÍNIMO', 'BAJO', 'MEDIO', 'CRÍTICO')
+            """)
+        if c.execute(
+            "SELECT 1 FROM ports WHERE port_entry = 'Escudo intacto' LIMIT 1"
+        ).fetchone():
+            c.execute("UPDATE ports SET port_entry = 'Shield intact' "
+                      "WHERE port_entry = 'Escudo intacto'")
 
         # Schema migration: an older cve_alerts table keyed on
         # UNIQUE(cve_id, ip, service) is rebuilt to include `network`, so the
@@ -524,6 +536,7 @@ def get_scan_diff(scan_id: int) -> dict:
     Returns {} if scan_id does not exist.
     """
     with _conn() as c:
+        c.execute("BEGIN")
         row = c.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
         if not row:
             return {}
@@ -753,7 +766,22 @@ def get_latest_scan_with_services() -> dict | None:
     Returns dict with keys: id, network, scan_time, targets {ip: [port_entries]}.
     """
     with _conn() as c:
-        scans = c.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 10").fetchall()
+        c.execute("BEGIN")
+        # Pre-filter candidate scans in SQL so marker/error-only scans are
+        # skipped without N+1 queries or an arbitrary 10-scan cap, then verify
+        # exact open-port syntax in Python via _has_open_ports().
+        scans = c.execute("""
+            SELECT s.*
+            FROM scans s
+            WHERE EXISTS (
+                SELECT 1
+                FROM hosts h
+                JOIN ports p ON p.host_id = h.id
+                WHERE h.scan_id = s.id
+                  AND (p.port_entry LIKE '%/tcp%open%' OR p.port_entry LIKE '%/udp%open%')
+            )
+            ORDER BY s.id DESC
+        """).fetchall()
         for scan in scans:
             targets = _hosts_for_scan(c, scan["id"])
             if any(_has_open_ports(ports) for ports in targets.values()):
@@ -865,6 +893,15 @@ def list_exploit_alerts(
     return [dict(row) for row in rows]
 
 
+def list_exploit_alert_networks() -> list[str]:
+    """Sorted network names that have at least one stored exploit alert."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT network FROM exploit_alerts ORDER BY network"
+        ).fetchall()
+    return [row["network"] for row in rows]
+
+
 def summarize_exploit_alerts() -> dict:
     """Exploit alert counts for dashboard host badges and summary tiles."""
     with _conn() as c:
@@ -895,8 +932,11 @@ def refresh_scan_host_risks(scan_id: int) -> None:
         if not scan_targets:
             return
 
+        # Only CPE-confirmed CVEs elevate stored host risk; unconfirmed
+        # description-based candidate matches stay advisory until verified.
         cve_rows = c.execute(
-            "SELECT ip, severity, impact FROM cve_alerts WHERE network = ?",
+            "SELECT ip, severity, impact FROM cve_alerts "
+            "WHERE network = ? AND COALESCE(match_type, 'cpe') != 'candidate'",
             (network,),
         ).fetchall()
         worst_cve_by_ip: dict[str, str] = {}

@@ -158,3 +158,22 @@ def test_host_card_renders_and_escapes_device_metadata(monkeypatch, tmp_path):
 
     api = client.get("/api/reports").json
     assert api[0]["metadata"]["192.0.2.11"]["model"] == "Google Nest Mini"
+
+
+def test_low_and_medium_hosts_use_distinct_non_critical_classes(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "tiers.db")
+    db.init_db()
+    targets = {
+        "192.0.2.1": ["22/tcp open ssh"],
+        "192.0.2.2": ["80/tcp open http"],
+        "192.0.2.3": ["23/tcp open telnet"],
+    }
+    db.save_scan("tiers", "a", targets)
+    db.save_scan("tiers", "b", targets)
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    page = client.get("/").get_data(as_text=True)
+    assert _host_classes(page, "192.0.2.1") == {"host", "low"}
+    assert _host_classes(page, "192.0.2.2") == {"host", "medium"}
+    assert _host_classes(page, "192.0.2.3") == {"host", "vuln"}

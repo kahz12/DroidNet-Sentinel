@@ -341,8 +341,10 @@ button.primary:active { transform: translateY(1px); }
     padding: 10px 12px;
     margin-top: 10px;
 }
-.host.vuln { border-left-color: var(--danger); }
-.host.new  { border-left-color: var(--warn);   }
+.host.vuln   { border-left-color: var(--danger); }
+.host.medium { border-left-color: var(--warn);   }
+.host.low    { border-left-color: var(--info);   }
+.host.new    { border-left-color: var(--warn);   }
 .host.unknown { border-left: 3px dashed var(--text-mut); }
 
 .host-head {
@@ -379,8 +381,10 @@ button.primary:active { transform: translateY(1px); }
     margin-top: 8px; font-family: var(--font-mono);
     font-size: 0.82rem; color: var(--text-mut);
 }
-.ports .ok-line  { color: var(--ok);  display: block; }
-.ports .bad-line { color: #ff7b72;    display: block; }
+.ports .ok-line   { color: var(--ok);  display: block; }
+.ports .info-line { color: var(--info); display: block; }
+.ports .warn-line { color: var(--warn); display: block; }
+.ports .bad-line  { color: #ff7b72;    display: block; }
 .ports .unknown-line { color: var(--text-mut); display: block; }
 
 .diff-box {
@@ -530,7 +534,6 @@ table.alerts { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
     scroll-margin-top: 80px;
 }
 .doc h2 { font-size: 1.15rem; margin-bottom: 10px; }
-.doc h3 { font-size: 0.95rem; margin: 16px 0 6px; color: var(--text); }
 .doc p, .doc li { color: var(--text-mut); margin-bottom: 8px; }
 .doc ul, .doc ol { padding-left: 22px; color: var(--text-mut); }
 .doc strong { color: var(--text); }

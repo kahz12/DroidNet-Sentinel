@@ -413,3 +413,55 @@ def test_init_db_migrates_legacy_hosts_table_without_metadata_columns(tmp_path: 
     assert dbmod.get_scan_diff(new_id)["metadata"] == {
         "10.0.0.5": {"hostname": "phone", "os": "Android 15"},
     }
+
+
+def test_get_latest_scan_with_services_looks_past_ten_empty_scans(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "deep_history.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    dbmod.save_scan("net-old", "20260101_000000", {"10.0.0.1": ["22/tcp open ssh OpenSSH 9.0"]})
+    for i in range(15):
+        dbmod.save_scan("net-empty", f"20260102_0000{i:02d}", {"10.0.0.2": ["Shield intact"]})
+
+    found = dbmod.get_latest_scan_with_services()
+    assert found is not None
+    assert found["network"] == "net-old"
+
+
+def test_refresh_scan_host_risks_ignores_unconfirmed_candidate_cves(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "risk_cand.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    scan_id = dbmod.save_scan("lab", "20261130_120000", {"10.0.0.5": ["22/tcp open ssh OpenSSH 9.6"]})
+    dbmod.save_cve_alert(
+        cve_id="CVE-2026-1111", severity="CRITICAL", score=9.8,
+        service="OpenSSH 9.6", ip="10.0.0.5", summary="x", impact="Candidate match: ...",
+        network="lab", scan_id=scan_id, match_type="candidate",
+    )
+    dbmod.refresh_scan_host_risks(scan_id)
+    assert dbmod.get_scan_diff(scan_id)["risks"]["10.0.0.5"] == "LOW"
+
+    dbmod.save_cve_alert(
+        cve_id="CVE-2026-2222", severity="CRITICAL", score=9.8,
+        service="OpenSSH 9.6", ip="10.0.0.5", summary="x", impact="Affected service: ...",
+        network="lab", scan_id=scan_id, match_type="cpe",
+    )
+    dbmod.refresh_scan_host_risks(scan_id)
+    assert dbmod.get_scan_diff(scan_id)["risks"]["10.0.0.5"] == "CRITICAL"
+
+
+def test_init_db_drops_duplicate_hosts_index_and_adds_wifi_ssid_index(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "idx.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    conn = sqlite3.connect(db_file)
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    conn.close()
+    assert "idx_hosts_scan_ip" not in names
+    assert "idx_wifi_ssid_id" in names

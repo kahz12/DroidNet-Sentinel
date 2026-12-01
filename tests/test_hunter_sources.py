@@ -164,3 +164,34 @@ def test_run_hunter_persists_exploits_and_elevates_host_risk(monkeypatch, source
     assert stored[0]["source"] == "searchsploit"
     # Public exploit automatically elevates host risk from MEDIUM to CRITICAL.
     assert db.get_scan_diff(scan_id)["risks"]["192.0.2.1"] == "CRITICAL"
+
+
+def test_local_searchsploit_rejects_flag_injection(monkeypatch):
+    ran = []
+    monkeypatch.setattr(hunter.subprocess, "run", lambda *a, **kw: ran.append(a))
+    assert hunter._hunt_exploits_local("--update") == []
+    assert hunter._hunt_exploits_local("  -u") == []
+    assert ran == []
+
+
+def test_vulners_query_escapes_lucene_operators(monkeypatch, out):
+    post = Mock(return_value=Reply(200, {"result": "OK", "data": {"search": []}}))
+    monkeypatch.setattr(hunter.requests, "post", post)
+    assert hunter._hunt_exploits_vulners("foo OR *:bar", KEY) == []
+    sent_query = post.call_args.kwargs["json"]["query"]
+    assert " OR " not in sent_query
+    assert r"\*\:bar" in sent_query
+
+
+def test_fallback_from_vulners_to_catalogue_persists_exploitdb_source(monkeypatch, sources, out):
+    monkeypatch.setattr(hunter, "_searchsploit_path", lambda: None)
+    monkeypatch.setattr(config, "VULNERS_API_KEY", KEY)
+    sources["vulners"].return_value = None
+    sources["catalogue"].return_value = [
+        {"Title": "dnsmasq 2.85 - PoC", "Path": "https://www.exploit-db.com/exploits/49757", "Date_Published": "2021-04-12"},
+    ]
+    db.save_scan("lab", "20261129_120000", {"192.0.2.1": ["53/tcp open domain dnsmasq 2.85"]})
+    found = hunter.run_hunter()
+    assert len(found) == 1
+    stored = db.list_exploit_alerts(network="lab", ip="192.0.2.1")
+    assert stored[0]["source"] == "exploitdb"

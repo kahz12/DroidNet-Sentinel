@@ -142,3 +142,11 @@ def test_evaluate_system_monitor_mode_requires_iw(monkeypatch):
 
     monkeypatch.setattr(env, "has_command", lambda cmd: cmd == "iw")
     assert env.evaluate_system()["monitor_mode_capable"] is True
+
+
+def test_wifi_recon_available_with_termux_wifi_scaninfo(monkeypatch):
+    line = _module_line(
+        _probe(monkeypatch, iw=False, nmcli=False, **{"termux-wifi-scaninfo": True}),
+        "Wi-Fi Recon",
+    )
+    assert line == "+ Wi-Fi Recon (802.11 audit)"

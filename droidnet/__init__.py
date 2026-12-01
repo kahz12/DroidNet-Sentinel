@@ -7,6 +7,7 @@ from pathlib import Path
 __version__ = "1.0.0"
 
 _DOTENV_LINE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*")
+_QUOTED_VALUE = re.compile(r'^([\'"])(.*)\1(?:\s+#.*)?$')
 
 
 def load_dotenv(path: Path) -> list[str]:
@@ -30,8 +31,9 @@ def load_dotenv(path: Path) -> list[str]:
         if not match or line.lstrip().startswith("#"):
             continue
         name, value = match.groups()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
+        quoted = _QUOTED_VALUE.fullmatch(value)
+        if quoted:
+            value = quoted.group(2)
         else:
             # Unquoted values may carry a trailing comment: "abc  # note" → "abc".
             value = re.sub(r"\s+#.*$", "", value)

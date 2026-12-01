@@ -8,6 +8,7 @@ under ``reports/``.
 """
 
 import html
+import ipaddress
 import json
 import re
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ from droidnet.core.database import (
 from droidnet.core.markup import esc
 from droidnet.core.risk import is_port_line, is_scan_error
 from droidnet.modules.sentinel import _sanitize_ssid
+from droidnet.modules.wifi_recon import format_signal
 
 EXPORT_FORMATS = ("both", "html", "md", "json", "all")
 
@@ -98,10 +100,11 @@ def _e(value: object) -> str:
 
 
 def _md_cell(value: object) -> str:
-    """Escape a value so it stays inside a single Markdown table cell."""
+    """Escape a value so it stays safely inside a single Markdown table cell or inline span."""
     text = str(value if value is not None else "")
     text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    text = text.replace("|", "\\|").strip()
+    text = text.replace("|", "\\|").replace("`", "\\`")
+    text = text.replace("<", "&lt;").replace(">", "&gt;").strip()
     return text or "—"
 
 
@@ -321,8 +324,9 @@ def collect_audit_bundle(scan_id: int | None = None) -> dict | None:
         scan = scans[0]
 
     network = scan["network"]
-    cves = list_cve_alerts(network=network)
-    exploits = list_exploit_alerts(network=network)
+    target_ips = set(scan.get("targets") or {})
+    cves = [c for c in list_cve_alerts(network=network) if c.get("ip") in target_ips]
+    exploits = [e for e in list_exploit_alerts(network=network) if e.get("ip") in target_ips]
 
     wifi_ssid = network
     wifi = get_latest_wifi_audit(ssid=network)
@@ -373,6 +377,15 @@ def collect_audit_bundle(scan_id: int | None = None) -> dict | None:
     }
 
 
+def _ip_sort_key(ip: str) -> tuple[int, int, str]:
+    """Numeric IPv4/IPv6 sort key with lexicographic fallback."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        return (0, addr.version, f"{int(addr):039d}")
+    except ValueError:
+        return (1, 0, ip)
+
+
 def _sorted_hosts(scan: dict) -> list[tuple[str, str, dict, list[str]]]:
     """Return [(ip, risk, meta, ports), ...] sorted by risk severity then IP."""
     order = {level: idx for idx, level in enumerate(_HOST_RISK_ORDER)}
@@ -383,7 +396,7 @@ def _sorted_hosts(scan: dict) -> list[tuple[str, str, dict, list[str]]]:
         (ip, risks.get(ip, "UNKNOWN"), metadata.get(ip) or {}, ports)
         for ip, ports in targets.items()
     ]
-    items.sort(key=lambda item: (order.get(item[1], 99), item[0]))
+    items.sort(key=lambda item: (order.get(item[1], 99), _ip_sort_key(item[0])))
     return items
 
 
@@ -436,7 +449,7 @@ def render_markdown_report(bundle: dict) -> str:
         for ap in bundle["wifi"]:
             ssid_label = ("* " if ap.get("associated") else "") + (ap.get("ssid") or "<hidden>")
             ch = str(ap["channel"]) if ap.get("channel") is not None else "—"
-            sig = f"{ap['signal']:.0f} dBm" if ap.get("signal") is not None else "—"
+            sig = format_signal(ap.get("signal"))
             deauth = "Yes" if ap.get("deauth_vulnerable") else "No"
             notes = "; ".join(ap.get("issues") or []) or "Hardened"
             lines.append(
@@ -567,7 +580,7 @@ def render_html_report(bundle: dict) -> str:
             ssid_cell = (f"<strong>* {_e(ssid_raw)}</strong>"
                          if ap.get("associated") else _e(ssid_raw))
             ch = _e(ap["channel"]) if ap.get("channel") is not None else "—"
-            sig = f"{ap['signal']:.0f} dBm" if ap.get("signal") is not None else "—"
+            sig = format_signal(ap.get("signal"))
             deauth = '<span class="pill r-critical">Yes</span>' if ap.get("deauth_vulnerable") else '<span class="pill r-minimal">No</span>'
             notes = "; ".join(ap.get("issues") or []) or "Hardened"
             wifi_rows.append(

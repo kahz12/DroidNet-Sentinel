@@ -113,7 +113,11 @@ def _validate_config(raw: dict) -> dict:
                 cleaned = valid
             out[key] = cleaned
         else:
-            out[key] = value
+            if key == "db_retention_days" and value < 0:
+                print(f"[!] config.json['{key}']: negative value ({value}); using default.")
+                out[key] = _fresh_default(default)
+            else:
+                out[key] = value
 
     extra = set(raw) - set(_CONFIG_SCHEMA)
     if extra:

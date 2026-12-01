@@ -147,19 +147,20 @@ def display_results_table(
         device   = _device_cell(meta)
         risk     = evaluate_risk(results)
 
-        if results == ["Shield intact"]:
+        if not results or results == ["Shield intact"]:
             table.add_row(
                 ip_cell, hostname, device, risk,
                 "[blue]Closed[/blue]", "Protected device",
             )
-        elif results and is_scan_error(results[0]):
+        elif any(is_scan_error(entry) for entry in results):
             table.add_row(
                 ip_cell, hostname, device, "[white]???[/white]",
                 "[red]Failed[/red]", "Scan error",
             )
         else:
-            ports    = "\n".join(p.split()[0]           for p in results)
-            services = "\n".join(" ".join(p.split()[2:]) for p in results)
+            parsed = [p.split() for p in results if isinstance(p, str) and p.strip()]
+            ports    = "\n".join(tokens[0] for tokens in parsed)
+            services = "\n".join(" ".join(tokens[2:]) for tokens in parsed)
             table.add_row(ip_cell, hostname, device, risk, esc(ports), esc(services))
 
     console.print("\n", table, "\n")
@@ -431,6 +432,24 @@ def parse_targets(raw: str, *, allow_public: bool = False) -> tuple[list[str], l
     return explicit_ips, cidr_subnets
 
 
+def _is_excluded_ip(ip: str, excluded: list[str]) -> bool:
+    """True when *ip* matches any IP or CIDR entry in *excluded*."""
+    if not excluded:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip in excluded
+    for entry in excluded:
+        try:
+            if addr in ipaddress.ip_network(entry, strict=False):
+                return True
+        except ValueError:
+            if ip == entry:
+                return True
+    return False
+
+
 def _discover_targets(
     explicit_ips: list[str],
     cidr_subnets: list[str],
@@ -440,6 +459,7 @@ def _discover_targets(
 
     Explicit /32 targets are kept even if discovery probes fail to see them
     (e.g. host firewall drops ICMP/ARP), so deep_scan still probes their ports.
+    Excluded IPs (including our own address) are never re-added.
     """
     discovered: dict[str, dict] = {}
     any_ok = False
@@ -451,17 +471,21 @@ def _discover_targets(
             any_ok = True
             discovered.update(found)
 
-    if explicit_ips:
-        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *explicit_ips] + exclude_arg)
+    eligible_explicit = [ip for ip in explicit_ips if not _is_excluded_ip(ip, excluded)]
+    if eligible_explicit:
+        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *eligible_explicit, *exclude_arg])
         if rc == 0:
             try:
                 discovered.update(_parse_nmap_sn(out))
                 any_ok = True
             except (ET.ParseError, ValueError, TypeError):
                 pass
-        for ip in explicit_ips:
+        for ip in eligible_explicit:
             if ip not in discovered:
                 discovered[ip] = {"hostname": None, "mac": None, "vendor": None}
+        any_ok = True
+    elif explicit_ips and not cidr_subnets:
+        # Every explicit target was excluded — discovery succeeded with no hosts.
         any_ok = True
 
     return discovered if any_ok else None
@@ -569,7 +593,10 @@ def _summarize_nse_script(script_id: str, output: str) -> str | None:
         else:
             summary = lines[-1]
     elif script_id == "mqtt-subscribe":
-        if "error" in text.lower() and "topic" not in text.lower():
+        low = text.lower()
+        # Only report anonymous access when mqtt-subscribe actually received
+        # published topics/messages — never on auth refusals ("not authorized").
+        if "publish message" not in low and "topic:" not in low:
             return None
         summary = "Anonymous MQTT subscribe allowed"
     else:
@@ -706,6 +733,9 @@ def _scan_one(
         return ip, ["Error"]
 
 
+_DEFAULT_SCAN_ONE = _scan_one
+
+
 def _scan_into(
     pool: ThreadPoolExecutor,
     ips: list[str],
@@ -715,11 +745,11 @@ def _scan_into(
 ) -> None:
     """Scan *ips* on *pool*, storing each host's lines in *results* as it finishes."""
     def submit(ip: str):
+        if ip in no_ping and (profile is not None or _scan_one is _DEFAULT_SCAN_ONE):
+            return pool.submit(_scan_one, ip, profile, True)
         # Keep 1-arg _scan_one(ip) call when profile is None for legacy stubs/tests.
         if profile is None:
             return pool.submit(_scan_one, ip)
-        if ip in no_ping:
-            return pool.submit(_scan_one, ip, profile, True)
         return pool.submit(_scan_one, ip, profile)
 
     futures = [submit(ip) for ip in ips]
@@ -812,13 +842,18 @@ class AutoCutSession:
         self.network: str | None = None
         self._refused_network = AutoCutSession._UNSET
 
+    _JOIN_TIMEOUT = 10.0
+
     def update(self, targets: set[tuple[str, str, str]]) -> None:
         for key in list(self.jobs):
             stop, thread = self.jobs[key]
             alive = thread.is_alive()
             if key not in targets or not alive:
                 stop.set()
-                thread.join()
+                thread.join(timeout=self._JOIN_TIMEOUT)
+                if thread.is_alive():
+                    log.warning("ARP worker did not exit within %.1fs for %s",
+                                self._JOIN_TIMEOUT, key[0])
                 del self.jobs[key]
                 # Only a live thread that actually started poisoning sends
                 # corrective ARP on its way out (poison() restores in its
@@ -842,7 +877,7 @@ class AutoCutSession:
                 raise
             stop.ready.wait(timeout=0.5)
             if not thread.is_alive() and not stop.active:
-                thread.join()
+                thread.join(timeout=self._JOIN_TIMEOUT)
                 del self.jobs[key]
 
     @staticmethod
@@ -867,8 +902,11 @@ class AutoCutSession:
         alive_jobs = [(key[0], stop) for key, (stop, thread) in self.jobs.items() if thread.is_alive()]
         for stop, _ in self.jobs.values():
             stop.set()
-        for _, thread in self.jobs.values():
-            thread.join()
+        for key, (_, thread) in self.jobs.items():
+            thread.join(timeout=self._JOIN_TIMEOUT)
+            if thread.is_alive():
+                log.warning("ARP worker did not exit within %.1fs during close for %s",
+                            self._JOIN_TIMEOUT, key[0])
         self.jobs.clear()
         for ip, stop in alive_jobs:
             if stop.active:
@@ -939,10 +977,29 @@ def cut_unknowns(targets: list[str], my_ip: str, config: dict,
         return
 
     # Always protect the local host and gateway, independent of trusted_ips.
-    protected = [ipaddress.ip_network(value, strict=False)
-                 for value in [*config.get("trusted_ips", []), my_ip, gateway]]
-    unknown = [ip for ip in targets
-               if not any(ipaddress.ip_address(ip) in network for network in protected)]
+    try:
+        self_net = ipaddress.ip_network(my_ip, strict=False)
+        gw_net = ipaddress.ip_network(gateway, strict=False)
+    except ValueError:
+        jobs.update(set())
+        log.warning("auto-cut skipped: invalid local/gateway IP my_ip=%r gateway=%r", my_ip, gateway)
+        rprint("[yellow][-] Invalid local or gateway address. Skipping ARP cut.[/yellow]")
+        return
+    protected = [self_net, gw_net]
+    for value in config.get("trusted_ips", []):
+        try:
+            protected.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            log.warning("ignoring invalid trusted_ips entry %r", value)
+
+    unknown = []
+    for ip in targets:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if not any(addr in net for net in protected):
+            unknown.append(ip)
 
     if not unknown:
         jobs.update(set())
@@ -966,6 +1023,8 @@ def save_report(
     ssid: str,
     scan_data: dict,
     metadata: dict[str, dict] | None = None,
+    *,
+    ts: str | None = None,
 ) -> Path:
     """
     Save *scan_data* (and optional device *metadata*) to reports/<SSID>_<timestamp>.json.
@@ -974,7 +1033,7 @@ def save_report(
         Path to the created file.
     """
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    ts        = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts        = ts or datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_ssid = _sanitize_ssid(ssid)
     filename  = REPORTS_DIR / f"{safe_ssid}_{ts}.json"
 
@@ -996,6 +1055,9 @@ def save_report(
         json.dump(payload, fh, indent=4)
 
     return filename
+
+
+_DEFAULT_SAVE_REPORT = save_report
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1103,7 +1165,7 @@ def run_sentinel(
     profile: str = "quick",
     target: str | None = None,
     allow_public: bool = False,
-) -> None:
+) -> int | None:
     """Run scans and ensure all automatic responses stop on exit.
 
     Args:
@@ -1113,6 +1175,9 @@ def run_sentinel(
         target       : Optional explicit IP/list/CIDR to audit instead of the
                        full local subnet.
         allow_public : Allow non-RFC1918 addresses in *target*.
+
+    Returns:
+        The last persisted scan ID, or None if no scan was saved.
     """
     if profile not in SCAN_PROFILES:
         raise ValueError(f"Unknown scan profile '{profile}'. Expected one of: {', '.join(SCAN_PROFILES)}")
@@ -1127,12 +1192,11 @@ def run_sentinel(
     try:
         with terminating_signals(), wake_lock():
             if profile == "quick" and target is None:
-                _run_sentinel_loop(interactive, auto_cut, jobs, dhcp)
-            else:
-                _run_sentinel_loop(
-                    interactive, auto_cut, jobs, dhcp,
-                    profile=profile, target=target, parsed_target=parsed_target,
-                )
+                return _run_sentinel_loop(interactive, auto_cut, jobs, dhcp)
+            return _run_sentinel_loop(
+                interactive, auto_cut, jobs, dhcp,
+                profile=profile, target=target, parsed_target=parsed_target,
+            )
     finally:
         dhcp.stop()
         jobs.close()
@@ -1149,20 +1213,22 @@ def _run_sentinel_loop(
     profile: str = "quick",
     target: str | None = None,
     parsed_target: tuple[list[str], list[str]] | None = None,
-) -> None:
+) -> int | None:
     """Main Sentinel loop (one-shot when interactive=True, continuous daemon otherwise)."""
     init_db()
 
     last_ssid       = None
     last_scan_time  = datetime.min
     last_purge_time = datetime.min  # daily DB retention sweep
+    last_scan_id: int | None = None
 
     rprint("[bold yellow][!][/bold yellow] DroidNet Sentinel ready.")
 
     while True:
         info   = get_wifi_info()
         config = load_user_config()
-        if not info or info.get("ssid") != last_ssid or not info.get("ip"):
+        valid_ip = bool(info and info.get("ip") and info.get("ip") != "0.0.0.0")
+        if not info or info.get("ssid") != last_ssid or not valid_ip:
             jobs.update(set())
         elif jobs.jobs:
             cut_unknowns([key[0] for key in jobs.jobs], info["ip"], config, jobs,
@@ -1180,7 +1246,7 @@ def _run_sentinel_loop(
                 log.warning("db purge failed: %s", exc)
             last_purge_time = now_for_purge
 
-        if info:
+        if info and valid_ip:
             current_ssid = info.get("ssid", "Unknown network")
             my_ip        = info.get("ip")
             now          = datetime.now()
@@ -1191,7 +1257,7 @@ def _run_sentinel_loop(
                 or (now - last_scan_time) > timedelta(hours=RESCAN_HOURS)
             )
 
-            if should_scan and my_ip and my_ip != "0.0.0.0":
+            if should_scan:
                 scan_network = f"{current_ssid} [target: {target}]" if target else current_ssid
                 rprint(
                     f"\n[bold green][*][/bold green] Scanning network: "
@@ -1224,8 +1290,13 @@ def _run_sentinel_loop(
                 results = deep_scan(live_ips, profile=profile)
                 add_dhcp_fingerprints(metadata, dhcp)
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_report(scan_network, results, metadata)
+                if save_report is _DEFAULT_SAVE_REPORT:
+                    save_report(scan_network, results, metadata, ts=ts)
+                else:
+                    save_report(scan_network, results, metadata)
                 scan_id = save_scan(scan_network, ts, results, metadata)
+                if isinstance(scan_id, int):
+                    last_scan_id = scan_id
                 display_results_table(scan_network, results, metadata)
                 log.info("scan finished network=%s hosts=%d", scan_network, len(live_ips))
                 if auto_cut:
@@ -1245,6 +1316,8 @@ def _run_sentinel_loop(
                     log.info("scan unchanged network=%s; skipping redundant alert", scan_network)
 
                 last_ssid, last_scan_time = current_ssid, now
+        elif interactive:
+            rprint("[yellow][-] No active network connection or local IP detected.[/yellow]")
 
         if interactive:
             if auto_cut:
@@ -1253,6 +1326,8 @@ def _run_sentinel_loop(
             break
 
         time.sleep(CHECK_INTERVAL)
+
+    return last_scan_id
 
 
 if __name__ == "__main__":

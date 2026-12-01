@@ -206,10 +206,24 @@ def _join_maker(maker: str | None, model: str | None) -> str | None:
     return model if brand in model.lower() else clean_text(f"{maker} {model}")
 
 
+def _xml_preview(body: bytes) -> str:
+    """Decode *body* honouring UTF-16/UTF-32 BOMs so DTD checks cannot be bypassed."""
+    if body.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return body.decode("utf-32", errors="replace")
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return body.decode("utf-16", errors="replace")
+    if b"\x00" in body[:4]:
+        enc = "utf-16-be" if body[:1] == b"\x00" else "utf-16-le"
+        return body.decode(enc, errors="replace")
+    return body.decode("latin-1")
+
+
 def _parse_description(body: bytes) -> dict[str, str | None]:
     """Maker, model and friendly name from a UPnP device description."""
-    # Descriptions never need a DTD; refusing one rules out entity expansion.
-    if b"<!DOCTYPE" in body or b"<!ENTITY" in body:
+    # Descriptions never need a DTD; refusing one (across ASCII, UTF-8, UTF-16
+    # and UTF-32) rules out entity expansion.
+    preview = _xml_preview(body)
+    if "<!DOCTYPE" in preview or "<!ENTITY" in preview:
         return {}
     try:
         root = ET.fromstring(body)

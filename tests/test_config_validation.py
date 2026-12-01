@@ -50,6 +50,11 @@ def test_validate_rejects_bool_for_int_field():
     assert out["db_retention_days"] == 90
 
 
+def test_validate_rejects_negative_retention_but_keeps_zero():
+    assert _validate_config({"db_retention_days": -5})["db_retention_days"] == 90
+    assert _validate_config({"db_retention_days": 0})["db_retention_days"] == 0
+
+
 def test_validate_rejects_non_dict_top_level():
     out = _validate_config(["not", "a", "dict"])  # type: ignore[arg-type]
     assert out == {"excluded_ips": [], "trusted_ips": [], "db_retention_days": 90}

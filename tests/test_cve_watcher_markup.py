@@ -42,7 +42,7 @@ def test_run_survives_hostile_banner_and_network(out, monkeypatch):
     monkeypatch.setattr(cve, "get_latest_scan_with_services",
                         lambda: {"network": NETWORK, "id": 1,
                                  "targets": {"192.0.2.5": [BANNER]}})
-    monkeypatch.setattr(cve, "build_cpe_name", lambda *_: None)
+    monkeypatch.setattr(cve, "build_cpe_names", lambda *_: [])
     monkeypatch.setattr(cve, "query_nvd", lambda *_, **__: [hostile_cve])
     monkeypatch.setattr(cve, "save_cve_alert", Mock())
     monkeypatch.setattr(cve, "send_alert", Mock())
@@ -74,6 +74,17 @@ def test_tables_render_cells_literally_but_keep_own_styles(out):
         assert token in text, token
     # The module's own severity markup is still interpreted, not escaped.
     assert "HIGH" in text and "[red]HIGH" not in text
+
+
+def test_zero_cvss_score_renders_as_0_0_not_dash(out):
+    match = {
+        "cve_id": "CVE-2026-0000", "severity": "NONE", "score": 0.0,
+        "service": "nginx 1.24", "ips": ["192.0.2.1"], "impact": "Low risk",
+        "match_type": "cpe",
+    }
+    cve.display_cve_table([match])
+    assert "0.0" in out()
+    assert "(0.0)" in cve._build_telegram_report([match], "Lab")
 
 
 def test_cve_table_drops_impact_column_on_narrow_terminals(monkeypatch):

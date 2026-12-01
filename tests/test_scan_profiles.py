@@ -160,3 +160,39 @@ def test_deep_scan_retries_unreachable_hosts_with_no_ping(monkeypatch):
     assert "-Pn" not in calls[0]
     assert "-Pn" in calls[1]
     assert "-Pn" in calls[2] and "-sV" in calls[2]
+
+
+def test_mqtt_subscribe_requires_positive_topic_evidence():
+    assert sentinel._summarize_nse_script("mqtt-subscribe", "Connection Refused: not authorized") is None
+    assert sentinel._summarize_nse_script("mqtt-subscribe", "not authorized") is None
+    assert sentinel._summarize_nse_script(
+        "mqtt-subscribe", "Publish Message:\n  Topic: $SYS/broker/version\n  Payload: 2.0"
+    ) == "mqtt-subscribe: Anonymous MQTT subscribe allowed"
+
+
+def test_discover_targets_respects_excluded_explicit_ips(monkeypatch):
+    empty = '<nmaprun><runstats><finished exit="success"/></runstats></nmaprun>'
+    monkeypatch.setattr(sentinel, "_run_nmap_sn", lambda argv: (0, empty))
+    found = sentinel._discover_targets(["192.0.2.1", "192.0.2.2"], [], ["192.0.2.2"])
+    assert list(found.keys()) == ["192.0.2.1"]
+    assert sentinel._discover_targets(["192.0.2.2"], [], ["192.0.2.2"]) == {}
+
+
+def test_deep_scan_default_profile_retries_unreachable_with_no_ping(monkeypatch):
+    calls = []
+    down = '<nmaprun><runstats><finished exit="success"/></runstats></nmaprun>'
+    open_p1 = _xml(
+        '<port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port>'
+    )
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if "-Pn" not in argv:
+            return _ok(down)
+        return _ok(open_p1)
+
+    monkeypatch.setattr(sentinel.subprocess, "run", fake_run)
+    res = sentinel.deep_scan(["192.0.2.9"])
+    assert res == {"192.0.2.9": ["80/tcp open http"]}
+    assert "-Pn" not in calls[0]
+    assert "-Pn" in calls[1]

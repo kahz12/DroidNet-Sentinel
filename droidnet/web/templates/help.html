@@ -81,6 +81,25 @@
                        CVE alerts.</p>
                 </div>
                 <div class="feat">
+                    <h4>Wi-Fi Recon (802.11)</h4>
+                    <p>Audits nearby and associated APs for weak encryption,
+                       TKIP, WPS, PMF (802.11w) and potential Evil Twin
+                       downgrades via <code>python main.py wifi</code>.</p>
+                </div>
+                <div class="feat">
+                    <h4>Full Audit &amp; Export</h4>
+                    <p>Runs Wi-Fi recon, network scan, CVE correlation, Hunter
+                       and exports self-contained HTML / Markdown / JSON
+                       reports (<code>python main.py audit</code> /
+                       <code>export</code>).</p>
+                </div>
+                <div class="feat">
+                    <h4>Guard log</h4>
+                    <p>Persistent audit journal of every automatic ARP cut,
+                       restore and refusal recorded by <code>--auto-cut</code>
+                       (<code>python main.py guard-log</code>).</p>
+                </div>
+                <div class="feat">
                     <h4>Spoofer (ARP)</h4>
                     <p>Manual ARP-poisoning tool for cutting access to
                        an IP. <strong>Authorised use only.</strong></p>
@@ -143,19 +162,25 @@
 
         <section id="risk">
             <h2>Risk levels</h2>
-            <p>Sentinel assigns one risk label per host based on the
-               set of open TCP ports it found:</p>
+            <p>Sentinel assigns one risk label per host from its open TCP/UDP
+               ports and safe NSE findings, and promotes it when CVE Watcher
+               or Hunter confirms high-impact vulnerabilities or public
+               exploits:</p>
             <table class="risk-table">
                 <tr><th>Label</th><th>Trigger</th><th>What it means</th></tr>
                 <tr>
                     <td><span class="pill r-critical">CRITICAL</span></td>
-                    <td>FTP / Telnet / SMB / NetBIOS / RDP</td>
-                    <td>High-impact service that should not be
-                        exposed on a typical home network.</td>
+                    <td>FTP / Telnet / SMB / NetBIOS / RDP, unauthenticated
+                        Docker / ADB, anonymous FTP/MQTT, CISA KEV, CRITICAL
+                        CVE or public exploit</td>
+                    <td>High-impact exposure that should not remain open on a
+                        typical LAN.</td>
                 </tr>
                 <tr>
                     <td><span class="pill r-medium">MEDIUM</span></td>
-                    <td>HTTP / HTTP-alt / DNS / SSDP / NFS / MQTT / CoAP</td>
+                    <td>HTTP / HTTP-alt / DNS / SSDP / NFS / MQTT / CoAP,
+                        sensitive UDP (SNMP/TFTP), exposed DB/WinRM, or
+                        HIGH/MEDIUM CVE</td>
                     <td>Service exposed to the LAN. Often expected,
                         but worth a banner check.</td>
                 </tr>
@@ -196,6 +221,9 @@
                     urgent first. Accepts <code>network</code>,
                     <code>ip</code> and <code>severity</code> filters,
                     like the CVE alerts page.</li>
+                <li><code>GET /api/exploits</code> — public exploit hits
+                    recorded by Hunter. Accepts <code>network</code> and
+                    <code>ip</code> filters.</li>
                 <li><code>GET /api/guard-log</code> — recent ARP-cut
                     guardian events. Accepts <code>action</code> and
                     <code>limit</code> filters.</li>

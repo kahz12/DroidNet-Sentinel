@@ -20,7 +20,7 @@ from droidnet           import __version__
 from droidnet.config    import REPORTS_DIR
 from droidnet.core.logger import get_logger
 from droidnet.core.markup import esc
-from droidnet.platform.utils import check_root, get_default_iface
+from droidnet.platform.utils import check_root, get_default_gateway, get_default_iface
 
 log = get_logger(__name__)
 
@@ -50,8 +50,8 @@ _BANNER_SUB = r"""
 """
 
 
-def print_banner() -> None:
-    """Render the ASCII banner, version pill and capability summary."""
+def print_banner(*, probe: bool = True) -> None:
+    """Render the ASCII banner, version pill and optional capability summary."""
     console.print(Text(_BANNER_ART, style="bold cyan"))
     console.print(Text(_BANNER_SUB, style="bold red"))
 
@@ -66,6 +66,8 @@ def print_banner() -> None:
     console.print(Panel(subtitle, style="cyan", expand=False, padding=(0, 2)))
     console.print()
 
+    if not probe:
+        return
     try:
         from droidnet.core.env import evaluate_system, display_capabilities
         display_capabilities(evaluate_system())
@@ -405,8 +407,9 @@ def _run_spoofer_interactive() -> None:
         return
 
     console.print("\n[bold cyan]── ARP Spoofer ──[/bold cyan]")
+    default_gw = get_default_gateway() or "192.168.1.1"
     target_ip  = Prompt.ask("  Victim IP")
-    gateway_ip = Prompt.ask("  Gateway IP", default="192.168.1.1")
+    gateway_ip = Prompt.ask("  Gateway IP", default=default_gw)
     iface      = Prompt.ask("  Interface",  default=get_default_iface())
     console.print()
     poison(target_ip, gateway_ip, iface)
@@ -485,7 +488,14 @@ def _run_deauther_interactive() -> None:
 
     target = BROADCAST if raw_target.lower() == "broadcast" else raw_target
     console.print()
-    deauth_target(target, bssid, iface)
+    hint_channel = hint.get("channel") if hint else None
+    try:
+        if hint_channel is not None and bssid.upper() == (hint.get("bssid") or "").upper():
+            deauth_target(target, bssid, iface, channel=int(hint_channel))
+        else:
+            deauth_target(target, bssid, iface)
+    except ValueError as exc:
+        rprint(f"[red][✗] {esc(exc)}[/red]")
 
 
 def list_reports() -> None:
@@ -512,15 +522,23 @@ def list_reports() -> None:
         try:
             with path.open() as fh:
                 data = json.load(fh)
-            ts = data.get("time", "")
+            # Support both raw Sentinel snapshots and exported audit_*.json bundles.
+            if isinstance(data, dict) and isinstance(data.get("scan"), dict) and "targets" not in data:
+                scan = data["scan"]
+                network = scan.get("network", "?")
+                ts = scan.get("scan_time", "")
+                targets = scan.get("targets") or {}
+            else:
+                network = data.get("network", "?")
+                ts = data.get("time", "")
+                targets = data.get("targets") or {}
             try:
                 ts = datetime.strptime(ts, "%Y%m%d_%H%M%S").strftime("%d/%m/%Y %H:%M")
             except (ValueError, TypeError) as exc:
                 log.debug("report %s: unparseable time %r (%s)", path.name, ts, exc)
-            hosts = str(len(data.get("targets", {})))
+            hosts = str(len(targets))
             # Report contents and file names derive from SSIDs: render literally.
-            table.add_row(str(i), esc(data.get("network", "?")), esc(ts), hosts,
-                          esc(path.name))
+            table.add_row(str(i), esc(network), esc(ts), hosts, esc(path.name))
         except Exception as exc:
             log.debug("report %s: could not read (%s)", path.name, exc)
             table.add_row(str(i), "?", "?", "?", esc(path.name))
@@ -604,7 +622,10 @@ def interactive_menu() -> None:
             break
 
         console.print()
-        actions[choice]()
+        try:
+            actions[choice]()
+        except KeyboardInterrupt:
+            rprint("\n[bold yellow][!][/bold yellow] Action cancelled.")
         console.print()
 
         try:

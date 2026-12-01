@@ -64,7 +64,6 @@ def test_invalid_windows_are_still_rejected(days):
 @pytest.mark.parametrize("product", ["Portable SDK for UPnP devices", "Portable SDK for UPnP"])
 def test_libupnp_maps_to_both_nvd_vendor_names(product):
     assert cve.build_cpe_names(product, "1.6.19") == [LIBUPNP, PUPNP]
-    assert cve.build_cpe_name(product, "1.6.19") == LIBUPNP
 
 
 def test_single_vendor_products_keep_one_cpe():
@@ -100,8 +99,20 @@ def test_cves_from_every_cpe_are_merged_once(router):
     result = cve.run_cve_watcher(days_back=None)
     assert sorted(m["cve_id"] for m in result) == ["CVE-2016-8863", "CVE-2020-13848", "CVE-2021-28302"]
     assert {m["match_type"] for m in result} == {"cpe"}
-    # Every query — both CPEs and the description search — drops the window.
-    assert [days for _, days in router.calls] == [None, None, None]
+    # Both CPE queries run all-time (None), while the secondary description
+    # search for unanalysed CVEs stays bounded to 120 days to avoid paginating
+    # decades of already-analysed history.
+    assert [days for _, days in router.calls] == [None, None, 120]
+
+
+def test_unmapped_product_all_time_description_search_stays_unbounded(monkeypatch):
+    db.save_scan("lab", "20261109_120000", {"192.0.2.1": ["8080/tcp open http CustomServer 2.1"]})
+    calls = []
+    monkeypatch.setattr(cve, "query_nvd", lambda kw, days_back=120, cpe_name=None: (calls.append((kw, days_back, cpe_name)), [])[1])
+    monkeypatch.setattr(cve.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cve, "send_alert", lambda **_: None)
+    cve.run_cve_watcher(days_back=None)
+    assert calls == [("CustomServer", None, None)]
 
 
 def test_failure_of_any_cpe_query_marks_the_service_incomplete(router):

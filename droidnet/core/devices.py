@@ -259,11 +259,16 @@ def reverse_lookup(ips: list[str], server: str, timeout: float = 2.0,
         try:
             # A connected socket only receives datagrams from the server.
             sock.connect((server, port))
-            for txid, ip in zip(_query_ids(len(ips)), ips, strict=True):
-                qname = _reverse_name(ip)
+            v4_ips = []
+            for ip in ips:
+                try:
+                    v4_ips.append((ip, _reverse_name(ip)))
+                except ValueError:
+                    continue
+            for txid, (ip, qname) in zip(_query_ids(len(v4_ips)), v4_ips, strict=True):
                 sock.send(_build_ptr_query(qname, txid))
                 pending[txid] = (ip, qname)
-        except (OSError, ValueError):
+        except OSError:
             if not pending:
                 return names
         deadline = time.monotonic() + timeout
@@ -418,10 +423,21 @@ class _Hints:
         return {"hostname": self.hostname, "model": model, "name": name}
 
 
-def _ptr_queries(asks: list[tuple[str, str]]) -> list[tuple[str, int, bytes]]:
-    """(ip, name) pairs → (ip, txid, mDNS PTR query) with fresh transaction ids."""
-    return [(ip, txid, _build_query(name, _TYPE_PTR, txid, flags=0))
+def _ptr_queries(asks: list[tuple[str, str]]) -> list[tuple[str, str, int, bytes]]:
+    """(ip, name) pairs → (ip, name, txid, mDNS PTR query) with fresh transaction ids."""
+    return [(ip, name, txid, _build_query(name, _TYPE_PTR, txid, flags=0))
             for (ip, name), txid in zip(asks, _query_ids(len(asks)), strict=True)]
+
+
+def _reply_owners(data: bytes) -> set[str]:
+    """Lowercased question and answer owner names carried by a DNS reply."""
+    try:
+        _, _, questions, records = _parse_message(data)
+    except (ValueError, struct.error):
+        return set()
+    owners = {".".join(q).lower() for q in questions}
+    owners.update(".".join(r.name).lower() for r in records)
+    return owners
 
 
 def _exchange(asks: dict[socket.socket, list[tuple[str, str]]], hints: dict[str, _Hints],
@@ -447,12 +463,12 @@ def _exchange(asks: dict[socket.socket, list[tuple[str, str]]], hints: dict[str,
     without mDNS get that second packet too, which costs nothing but a few
     bytes. The whole exchange never exceeds *timeout* seconds.
     """
-    pending: dict[tuple[socket.socket, str, int], bytes] = {}
+    pending: dict[tuple[socket.socket, str, int], tuple[str, bytes]] = {}
     for sock, pairs in asks.items():
-        for ip, txid, packet in _ptr_queries(pairs):
+        for ip, qname, txid, packet in _ptr_queries(pairs):
             try:
                 sock.sendto(packet, (ip, port))
-                pending[(sock, ip, txid)] = packet
+                pending[(sock, ip, txid)] = (qname.lower(), packet)
             except OSError:
                 continue
     reached: dict[str, socket.socket] = {}
@@ -465,7 +481,7 @@ def _exchange(asks: dict[socket.socket, list[tuple[str, str]]], hints: dict[str,
     while True:
         now = time.monotonic()
         if resend_at is not None and now >= resend_at:
-            for (sock, ip, _), packet in pending.items():
+            for (sock, ip, _), (_, packet) in pending.items():
                 try:
                     sock.sendto(packet, (ip, port))
                 except OSError:
@@ -494,7 +510,19 @@ def _exchange(asks: dict[socket.socket, list[tuple[str, str]]], hints: dict[str,
             if not had_model_service and host.offers_model_service():
                 reached.setdefault(source, sock)
             if pending:
-                pending.pop((sock, source, struct.unpack("!H", data[:2])[0]), None)
+                txid = struct.unpack("!H", data[:2])[0]
+                if txid:
+                    pending.pop((sock, source, txid), None)
+                else:
+                    # RFC 6762 §18.1: many mDNS responders reply with txid=0;
+                    # match those replies against pending queries by owner name.
+                    owners = _reply_owners(data)
+                    matched = [
+                        key for key, (qname, _) in pending.items()
+                        if key[0] is sock and key[1] == source and qname in owners
+                    ]
+                    for key in matched:
+                        pending.pop(key, None)
                 if not pending:
                     deadline = min(deadline, time.monotonic() + _MDNS_LINGER)
                     resend_at = None
@@ -527,17 +555,26 @@ def mdns_probe(ips: list[str], timeout: float = 1.0,
     """
     if not ips:
         return {}
-    hints = {ip: _Hints() for ip in ips}
+    v4_ips = []
+    for ip in ips:
+        try:
+            ipaddress.IPv4Address(ip)
+            v4_ips.append(ip)
+        except ValueError:
+            continue
+    if not v4_ips:
+        return {}
+    hints = {ip: _Hints() for ip in v4_ips}
     service_list = ".".join(_SERVICE_LIST)
     with contextlib.ExitStack() as stack:
         try:
             first = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         except OSError:
             return {}
-        asks = [(ip, service_list) for ip in ips] + [(ip, _reverse_name(ip)) for ip in ips]
+        asks = [(ip, service_list) for ip in v4_ips] + [(ip, _reverse_name(ip)) for ip in v4_ips]
         _follow_up(_exchange({first: asks}, hints, timeout, port), hints, timeout, port)
 
-        retry = [ip for ip in ips if hints[ip].lists_only_other_services()]
+        retry = [ip for ip in v4_ips if hints[ip].lists_only_other_services()]
         if retry:
             extra = []
             for _ in range(_MDNS_EXTRA_PORTS):

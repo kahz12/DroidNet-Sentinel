@@ -72,8 +72,9 @@ def calls(monkeypatch):
     monkeypatch.setattr(wifi_recon,    "get_associated_ap_hint", lambda *a, **k: None)
     monkeypatch.setattr(auditor,       "run_full_audit",        recorder("run_full_audit"))
     monkeypatch.setattr(exporter,      "export_audit_report",   recorder("export_audit_report"))
-    monkeypatch.setattr(menu, "check_root",        lambda: True)
-    monkeypatch.setattr(menu, "get_default_iface", lambda: "wlan7")
+    monkeypatch.setattr(menu, "check_root",          lambda: True)
+    monkeypatch.setattr(menu, "get_default_gateway", lambda: None)
+    monkeypatch.setattr(menu, "get_default_iface",   lambda: "wlan7")
     return log
 
 
@@ -97,6 +98,15 @@ def test_banner_survives_a_failing_environment_probe(screen, monkeypatch):
     monkeypatch.setattr(env, "evaluate_system", lambda: 1 / 0)
     menu.print_banner()
     assert "Authorised use only" in screen()
+
+
+def test_banner_skips_environment_probe_when_disabled(screen, monkeypatch):
+    called = []
+    monkeypatch.setattr(env, "evaluate_system", lambda: called.append("eval") or {})
+    monkeypatch.setattr(env, "display_capabilities", lambda *a: called.append("show"))
+    menu.print_banner(probe=False)
+    assert called == []
+    assert f"v{menu.__version__}" in screen()
 
 
 # ── menu and help rendering ────────────────────────────────────────
@@ -227,6 +237,16 @@ def test_end_of_input_after_an_action_exits_cleanly(screen, keys, actions):
     assert screen().count(_MENU_TITLE) == 1
 
 
+def test_ctrl_c_inside_an_action_returns_to_the_menu(screen, keys, actions, monkeypatch):
+    monkeypatch.setattr(menu, "_run_hunter", _interrupt)
+    keys("3", "", "0")
+    menu.interactive_menu()
+    text = screen()
+    assert "Action cancelled." in text
+    assert text.count(_MENU_TITLE) == 2
+    assert "DroidNet Sentinel closed" in text
+
+
 # ── scan, daemon, Hunter, CVE Watcher, dashboard ───────────────────
 
 @pytest.mark.parametrize("answer, auto_cut", [("", False), ("n", False), ("y", True)])
@@ -299,6 +319,13 @@ def test_spoofer_asks_for_victim_gateway_and_interface(screen, keys, calls, type
     assert calls == [("poison", expected, {})]
 
 
+def test_spoofer_uses_detected_default_gateway(screen, keys, calls, monkeypatch):
+    monkeypatch.setattr(menu, "get_default_gateway", lambda: "192.168.2.1")
+    keys("192.168.2.50", "", "")
+    menu._run_spoofer_interactive()
+    assert calls == [("poison", ("192.168.2.50", "192.168.2.1", "wlan7"), {})]
+
+
 @pytest.mark.parametrize("typed, expected", [
     (("broadcast", BSSID, ""),  (deauther.BROADCAST, BSSID, "wlan0mon")),
     (("BROADCAST", BSSID, ""),  (deauther.BROADCAST, BSSID, "wlan0mon")),
@@ -308,6 +335,52 @@ def test_deauther_asks_for_target_bssid_and_interface(screen, keys, calls, typed
     keys(*typed)
     menu._run_deauther_interactive()
     assert calls == [("deauth_target", expected, {})]
+
+
+def test_deauther_forwards_hint_channel_when_bssid_matches(screen, keys, calls, monkeypatch):
+    monkeypatch.setattr(
+        wifi_recon,
+        "get_associated_ap_hint",
+        lambda *a, **k: {
+            "ssid": "LabAP",
+            "bssid": BSSID,
+            "channel": 11,
+            "pmf": "disabled",
+            "deauth_vulnerable": True,
+        },
+    )
+    keys("broadcast", "", "")
+    menu._run_deauther_interactive()
+    assert calls == [("deauth_target", (deauther.BROADCAST, BSSID, "wlan0mon"), {"channel": 11})]
+
+
+def test_deauther_omits_hint_channel_when_bssid_overridden(screen, keys, calls, monkeypatch):
+    other_bssid = "AA:11:22:33:44:55"
+    monkeypatch.setattr(
+        wifi_recon,
+        "get_associated_ap_hint",
+        lambda *a, **k: {
+            "ssid": "LabAP",
+            "bssid": BSSID,
+            "channel": 11,
+            "pmf": "disabled",
+            "deauth_vulnerable": True,
+        },
+    )
+    keys(MAC, other_bssid, "")
+    menu._run_deauther_interactive()
+    assert calls == [("deauth_target", (MAC, other_bssid, "wlan0mon"), {})]
+
+
+def test_deauther_reports_validation_errors_cleanly(screen, keys, calls, monkeypatch):
+    monkeypatch.setattr(
+        deauther,
+        "deauth_target",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("Invalid target MAC")),
+    )
+    keys("not-a-mac", BSSID, "wlan0mon")
+    menu._run_deauther_interactive()
+    assert "[✗] Invalid target MAC" in screen()
 
 
 # ── saved reports ──────────────────────────────────────────────────
@@ -347,6 +420,26 @@ def test_an_unreadable_report_still_gets_a_row(screen, monkeypatch, tmp_path):
     (tmp_path / "broken.json").write_text("{not json")
     menu.list_reports()
     assert "broken.json" in screen()
+
+
+def test_reports_lists_exported_audit_json_bundles(screen, monkeypatch, tmp_path):
+    monkeypatch.setattr(menu, "REPORTS_DIR", tmp_path)
+    _report(
+        tmp_path / "audit_LabWiFi_20260401_120000.json",
+        3_000,
+        generated_at="2026-04-01T12:00:00Z",
+        scan={
+            "network": "LabWiFi",
+            "scan_time": "20260401_120000",
+            "targets": {"192.0.2.1": ["22/tcp"], "192.0.2.2": []},
+        },
+    )
+    menu.list_reports()
+    text = screen()
+    assert "LabWiFi" in text
+    assert "01/04/2026 12:00" in text
+    assert "2" in text
+    assert "audit_LabWiFi_20260401_120000.json" in text
 
 
 # ── Wi-Fi recon, full audit and export wrappers ───────────────────

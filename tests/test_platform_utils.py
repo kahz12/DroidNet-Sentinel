@@ -83,6 +83,7 @@ def test_get_available_tools_on_termux(monkeypatch):
         "searchsploit": False,
         "iw": False,
         "termux-wifi-connectioninfo": True,
+        "termux-wifi-scaninfo": False,
         "termux-notification": False,
     }
     assert "nmcli" not in tools
@@ -389,7 +390,7 @@ def test_wifi_info_nmcli_nonzero_exit_and_c_locale(monkeypatch):
 
     monkeypatch.setattr(utils.subprocess, "run", fake_run)
     assert utils._get_wifi_info_nmcli() is None
-    assert calls == [["nmcli", "-t", "-f", "active,ssid,bssid", "dev", "wifi"]]
+    assert calls == [["nmcli", "-t", "-f", "active,ssid,bssid", "dev", "wifi", "list", "--rescan", "no"]]
     assert envs[0]["LC_ALL"] == "C"
 
 

@@ -182,3 +182,63 @@ def test_display_wifi_table_preserves_bssid_hex_and_handles_narrow_terminals(mon
     assert "\U0001f4bf" not in text  # 💿
     assert "UNIQUE-WIFI-NOTE" not in text
     assert "Wi-Fi issue notes hidden on narrow terminals" in text
+
+
+def test_parse_iw_does_not_duplicate_base_cipher_for_256bit():
+    sample = (
+        "BSS aa:bb:cc:dd:ee:99(on wlan0)\n"
+        "\tfreq: 5180.0\n"
+        "\tsignal: -45.0 dBm\n"
+        "\tSSID: StrongNet\n"
+        "\tRSN:\t * Version: 1\n"
+        "\t\t * Pairwise ciphers: CCMP-256 GCMP-256\n"
+        "\t\t * Authentication suites: SAE\n"
+    )
+    aps = wifi_recon.parse_iw_scan(sample)
+    assert aps[0]["ciphers"] == ["CCMP-256", "GCMP-256"]
+
+
+def test_parse_termux_wpa3_only_and_malformed_numbers():
+    payload = json.dumps([
+        {
+            "bssid": "aa:bb:cc:dd:ee:10",
+            "ssid": "PureWPA3",
+            "frequency_mhz": "bad",
+            "rssi": "",
+            "capabilities": "[WPA2-SAE-CCMP][WPS-PBC][ESS]",
+        }
+    ])
+    aps = wifi_recon.parse_termux_scan(payload)
+    assert len(aps) == 1
+    assert aps[0]["security"] == "WPA3"
+    assert aps[0]["wps"] == "enabled"
+    assert aps[0]["freq"] is None and aps[0]["signal"] is None
+
+
+def test_format_signal_distinguishes_dbm_and_nmcli_percent():
+    assert wifi_recon.format_signal(-58.0) == "-58 dBm"
+    assert wifi_recon.format_signal(82.0) == "82%"
+    assert wifi_recon.format_signal(None) == "—"
+
+
+def test_run_wifi_recon_logs_summary_and_sanitizes_ssid(monkeypatch):
+    infos = []
+    monkeypatch.setattr(wifi_recon.log, "info", lambda msg, *a: infos.append(msg % a if a else msg))
+    monkeypatch.setattr(wifi_recon, "init_db", lambda: None)
+    monkeypatch.setattr(wifi_recon, "save_wifi_audit", lambda _aps, _batch: None)
+    monkeypatch.setattr(wifi_recon, "display_wifi_table", lambda _aps: None)
+    monkeypatch.setattr(
+        wifi_recon,
+        "scan_wifi_networks",
+        lambda iface=None: [
+            {"ssid": "Evil\nFakeLog", "bssid": "AA:BB:CC:DD:EE:FF", "associated": True},
+            {"ssid": "Guest", "bssid": "11:22:33:44:55:66", "associated": False},
+        ],
+    )
+
+    wifi_recon.run_wifi_recon(iface="wlp3s0")
+
+    assert len(infos) == 1
+    assert "wifi recon finished iface=wlp3s0 aps=2" in infos[0]
+    assert "associated=Evil FakeLog" in infos[0]
+    assert "\n" not in infos[0]

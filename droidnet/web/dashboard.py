@@ -24,6 +24,7 @@ Routes:
     GET  /api/reports        → paginated scan JSON     (auth required)
     GET  /api/scan/<id>/diff → diff JSON for one scan  (auth required)
     GET  /api/alerts         → CVE alerts as JSON      (auth required)
+    GET  /api/exploits       → Hunter exploits as JSON (auth required)
     GET  /api/guard-log      → guard events as JSON    (auth required)
 
 Data source:
@@ -62,6 +63,7 @@ from droidnet.core.database import (
     init_db,
     list_cve_alert_networks,
     list_cve_alerts,
+    list_exploit_alert_networks,
     list_exploit_alerts,
     summarize_cve_alerts,
     summarize_exploit_alerts,
@@ -201,6 +203,7 @@ _LOGIN_WINDOW_SEC = 60.0
 _LOGIN_MAX_TRIES  = 5
 _LOGIN_MAX_IPS    = 10_000   # soft cap: beyond this, sweep fully-expired buckets
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
+_last_login_sweep = 0.0
 _login_lock = Lock()
 
 
@@ -228,10 +231,17 @@ def _login_rate_limited(ip: str) -> bool:
     Returns True if *ip* has exhausted its attempt quota in the window.
     Registers the current attempt when there is still quota.
     """
+    global _last_login_sweep
     now = time.monotonic()
     with _login_lock:
         if len(_login_attempts) > _LOGIN_MAX_IPS:
-            _sweep_login_attempts(now)
+            if now - _last_login_sweep >= _LOGIN_WINDOW_SEC:
+                _sweep_login_attempts(now)
+                _last_login_sweep = now
+            # Fail closed for unseen IPs while the table stays saturated so a
+            # flood of spoofed sources cannot grow memory unboundedly.
+            if len(_login_attempts) > _LOGIN_MAX_IPS and ip not in _login_attempts:
+                return True
         bucket = _login_attempts[ip]
         while bucket and bucket[0] < now - _LOGIN_WINDOW_SEC:
             bucket.popleft()
@@ -246,9 +256,17 @@ def _safe_next(value: str) -> str:
     Normalise the post-login ``next`` redirect target.
 
     Only same-site, root-relative paths are returned. Protocol-relative
-    (``//host``) and absolute (``scheme://host``) URLs collapse to ``/``.
+    (``//host``), backslash-prefixed (``/\\host``) and absolute
+    (``scheme://host``) URLs collapse to ``/``.
     """
-    if not value or not value.startswith("/") or value.startswith("//"):
+    if (
+        not value
+        or not isinstance(value, str)
+        or not value.startswith("/")
+        or value.startswith("//")
+        or "\\" in value
+        or any(ord(ch) < 32 for ch in value)
+    ):
         return "/"
     parsed = urlparse(value)
     if parsed.scheme or parsed.netloc:
@@ -313,7 +331,8 @@ def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if not session.get("authenticated"):
-            return redirect(url_for("login", next=request.path))
+            target = request.full_path.rstrip("?") if request.query_string else request.path
+            return redirect(url_for("login", next=target))
         return f(*args, **kwargs)
     return decorated
 
@@ -597,15 +616,15 @@ def create_app() -> Flask:
         counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "OTHER": 0}
         for a in alerts:
             counts[a["severity"] if a["severity"] in counts else "OTHER"] += 1
-        networks = (
-            list_cve_alert_networks()
-            if filtered
-            else sorted({a["network"] for a in alerts})
-        )
         exploits = [
             _exploit_for_display(e)
             for e in list_exploit_alerts(network=filters["network"], ip=filters["ip"])
         ]
+        networks = (
+            sorted(set(list_cve_alert_networks()) | set(list_exploit_alert_networks()))
+            if filtered
+            else sorted({a["network"] for a in alerts} | {e["network"] for e in exploits})
+        )
         return render_template(
             "alerts.html",
             alerts         = alerts,

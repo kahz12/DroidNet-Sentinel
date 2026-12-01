@@ -58,6 +58,8 @@ _SSID_RE     = re.compile(r"^\s*SSID:\s*(.*)$")
 _DS_CHAN_RE  = re.compile(r"^\s*DS Parameter set:\s*channel\s+(\d+)")
 _PRI_CHAN_RE = re.compile(r"^\s*\*\s*primary channel:\s*(\d+)")
 _HEX_CAP_RE  = re.compile(r"\(0x([0-9A-Fa-f]+)\)")
+_CIPHER_RE   = re.compile(r"(?<![A-Z0-9-])(?:CCMP-256|GCMP-256|GCMP|CCMP|TKIP|WEP)(?![A-Z0-9-])")
+_WPS_CAP_RE  = re.compile(r"\[WPS(?:\]|-)")
 
 # Security strength rank used to detect downgrade / Evil Twin candidates.
 _SECURITY_RANK = {
@@ -79,11 +81,31 @@ _RISK_STYLES = {
 }
 
 
+def format_signal(signal: float | int | None) -> str:
+    """Format AP signal strength: negative values as dBm, positive values (nmcli) as %."""
+    if signal is None:
+        return "—"
+    value = float(signal)
+    if value > 0:
+        return f"{value:.0f}%"
+    return f"{value:.0f} dBm"
+
+
+def _safe_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
+
+
 def freq_to_channel(freq_mhz: float | int | None) -> int | None:
     """Convert an IEEE 802.11 centre frequency in MHz to its channel number."""
-    if freq_mhz is None:
+    parsed = _safe_float(freq_mhz)
+    if parsed is None:
         return None
-    f = int(round(float(freq_mhz)))
+    f = round(parsed)
     if 2412 <= f <= 2472 and (f - 2407) % 5 == 0:
         return (f - 2407) // 5
     if f == 2484:
@@ -155,8 +177,8 @@ def _parse_iw_bss(bssid: str, header_tail: str, lines: list[str]) -> dict:
             low = stripped.lower()
             if "pairwise ciphers:" in low:
                 tail = stripped.split(":", 1)[1].upper()
-                for name in ("CCMP-256", "GCMP-256", "GCMP", "CCMP", "TKIP", "WEP"):
-                    if name in tail and name not in ciphers:
+                for name in _CIPHER_RE.findall(tail):
+                    if name not in ciphers:
                         ciphers.append(name)
             elif "authentication suites:" in low:
                 tail = stripped.split(":", 1)[1].upper()
@@ -314,9 +336,9 @@ def parse_termux_scan(stdout: str, associated_bssid: str | None = None) -> list[
             continue
         bssid = str(item["bssid"]).upper()
         caps = str(item.get("capabilities") or "").upper()
-        freq = item.get("frequency_mhz")
+        freq = _safe_float(item.get("frequency_mhz"))
         ciphers = [c for c in ("CCMP", "TKIP") if c in caps]
-        if "SAE" in caps and ("WPA2" in caps or "PSK" in caps):
+        if "SAE" in caps and "PSK" in caps:
             security = "WPA2/WPA3"
         elif "SAE" in caps:
             security = "WPA3"
@@ -336,13 +358,13 @@ def parse_termux_scan(stdout: str, associated_bssid: str | None = None) -> list[
         pmf = "required" if ("MFPR" in caps or security == "WPA3") else (
             "optional" if "MFPC" in caps else "disabled"
         )
-        wps = "enabled" if "[WPS]" in caps else "disabled"
+        wps = "enabled" if _WPS_CAP_RE.search(caps) else "disabled"
         aps.append({
             "bssid":      bssid,
             "ssid":       str(item.get("ssid") or ""),
             "channel":    freq_to_channel(freq),
-            "freq":       float(freq) if freq is not None else None,
-            "signal":     float(item["rssi"]) if item.get("rssi") is not None else None,
+            "freq":       freq,
+            "signal":     _safe_float(item.get("rssi")),
             "security":   security,
             "ciphers":    ciphers,
             "pmf":        pmf,
@@ -460,12 +482,15 @@ def scan_wifi_networks(iface: str | None = None) -> list[dict]:
 
         if not aps and has_command("nmcli"):
             try:
+                nm_cmd = [
+                    "nmcli", "-t", "-f",
+                    "IN-USE,BSSID,SSID,CHAN,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS",
+                    "dev", "wifi", "list",
+                ]
+                if iface:
+                    nm_cmd.extend(["ifname", iface])
                 proc = subprocess.run(
-                    [
-                        "nmcli", "-t", "-f",
-                        "IN-USE,BSSID,SSID,CHAN,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS",
-                        "dev", "wifi", "list",
-                    ],
+                    nm_cmd,
                     capture_output=True, text=True, stdin=subprocess.DEVNULL,
                     timeout=15, env={**os.environ, "LC_ALL": "C"},
                 )
@@ -474,7 +499,13 @@ def scan_wifi_networks(iface: str | None = None) -> list[dict]:
             except Exception as exc:
                 log.debug("nmcli wifi recon failed: %s", exc)
 
-    assessed = [assess_ap_posture(ap, aps) for ap in aps]
+    # Pre-index peers by SSID so Evil Twin checks run in O(N) instead of O(N^2).
+    by_ssid: dict[str, list[dict]] = {}
+    for ap in aps:
+        s = ap.get("ssid") or ""
+        if s:
+            by_ssid.setdefault(s, []).append(ap)
+    assessed = [assess_ap_posture(ap, by_ssid.get(ap.get("ssid") or "", [])) for ap in aps]
     assessed.sort(key=lambda a: (not a["associated"], -(a["signal"] if a["signal"] is not None else -999)))
     return assessed
 
@@ -526,7 +557,7 @@ def display_wifi_table(aps: list[dict]) -> None:
             else Text(ssid_raw)
         )
         ch_cell = str(ap["channel"]) if ap["channel"] is not None else "—"
-        sig_cell = f"{ap['signal']:.0f} dBm" if ap["signal"] is not None else "—"
+        sig_cell = format_signal(ap["signal"])
         deauth_cell = "[red]Yes[/red]" if ap["deauth_vulnerable"] else "[green]No[/green]"
         risk_cell = _RISK_STYLES.get(ap["risk"], esc(ap["risk"]))
         notes = "; ".join(ap["issues"]) if ap["issues"] else "Hardened"
@@ -558,5 +589,13 @@ def run_wifi_recon(iface: str | None = None) -> list[dict]:
     if aps:
         batch_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         save_wifi_audit(aps, batch_id)
+        assoc = next((ap.get("ssid") for ap in aps if ap.get("associated")), None)
+        safe_assoc = re.sub(r"[\r\n]+", " ", str(assoc)).strip() if assoc else "-"
+        log.info(
+            "wifi recon finished iface=%s aps=%d batch=%s associated=%s",
+            iface or "auto", len(aps), batch_id, safe_assoc,
+        )
+    else:
+        log.info("wifi recon finished iface=%s aps=0", iface or "auto")
     display_wifi_table(aps)
     return aps

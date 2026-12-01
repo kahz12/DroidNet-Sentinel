@@ -108,6 +108,7 @@ _MARIADB_COMPAT = re.compile(r"\b5\.5\.5-(\d+\.\d+[\w.]*)")
 
 # Curated NSE script summaries appended by sentinel._parse_ports.
 _NSE_SUFFIX = re.compile(r"\s*\[nse:.*\]\s*$")
+_INNER_PARENS = re.compile(r"\([^()]*\)")
 
 
 def _lookup_vendor_products(product: str) -> tuple[str, ...]:
@@ -151,12 +152,6 @@ def build_cpe_names(product: str, version: str) -> list[str]:
     return names
 
 
-def build_cpe_name(product: str, version: str) -> str | None:
-    """The first CPE of build_cpe_names(), or None; for single-CPE callers."""
-    names = build_cpe_names(product, version)
-    return names[0] if names else None
-
-
 def _description_name(product: str) -> str:
     """How CVE descriptions name *product*: nmap's string minus a role word."""
     for entry in _lookup_vendor_products(product):
@@ -194,8 +189,13 @@ def parse_service_info(port_entry: str) -> dict | None:
 
     # Strip NSE summaries appended by deep/standard scans before parsing product/version.
     remainder = _NSE_SUFFIX.sub("", remainder).strip()
-    # nmap's extra info sits in parentheses: "((Ubuntu))", "(workgroup: X)".
-    remainder = re.sub(r"\(.*?\)", "", remainder).strip()
+    # nmap's extra info sits in (possibly nested) parentheses: "((Ubuntu))", "(workgroup: X)".
+    while True:
+        stripped = _INNER_PARENS.sub("", remainder)
+        if stripped == remainder:
+            break
+        remainder = stripped
+    remainder = remainder.strip()
     remainder = _WILDCARD_VERSION.sub("", remainder)
 
     # The product is what precedes the first dotted number.

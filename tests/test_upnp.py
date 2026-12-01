@@ -58,9 +58,13 @@ def test_join_maker(maker, model, expected):
 @pytest.mark.parametrize("body", [
     b"not xml",
     b"<root><nodevice/></root>",
-    # Entity expansion is refused before parsing.
+    # Entity expansion is refused before parsing (UTF-8 and UTF-16).
     b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa">]><root><device>'
     b"<modelName>&a;</modelName></device></root>",
+    (
+        '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE r [<!ENTITY a "aaaa">]>'
+        "<root><device><modelName>&a;</modelName></device></root>"
+    ).encode("utf-16"),
 ])
 def test_unusable_descriptions(body):
     assert upnp._parse_description(body) == {}

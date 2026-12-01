@@ -59,9 +59,11 @@
         {% for ip, ports in scan.targets.items() %}
             {% set risk    = scan.risks.get(ip, 'MINIMAL') %}
             {% set is_new  = ip in scan.new_ips %}
-            {% set is_vuln = risk in ('CRITICAL', 'MEDIUM', 'LOW') %}
-            {% set is_unknown = not is_vuln and risk != 'MINIMAL' %}
-            <div class="host {% if is_new %}new{% elif is_vuln %}vuln{% elif is_unknown %}unknown{% endif %}">
+            {% set is_crit = risk == 'CRITICAL' %}
+            {% set is_med  = risk == 'MEDIUM' %}
+            {% set is_low  = risk == 'LOW' %}
+            {% set is_unknown = risk not in ('CRITICAL', 'MEDIUM', 'LOW', 'MINIMAL') %}
+            <div class="host {% if is_new %}new{% elif is_crit %}vuln{% elif is_med %}medium{% elif is_low %}low{% elif is_unknown %}unknown{% endif %}">
                 <div class="host-head">
                     <span class="ip">{{ ip }}</span>
                     {% if is_new %}<span class="badge badge-new">new</span>{% endif %}
@@ -95,8 +97,12 @@
                 {% for port in ports %}
                     {% if is_unknown %}
                         <span class="unknown-line">? {{ port }}</span>
-                    {% elif is_vuln %}
+                    {% elif is_crit %}
                         <span class="bad-line">! {{ port }}</span>
+                    {% elif is_med %}
+                        <span class="warn-line">! {{ port }}</span>
+                    {% elif is_low %}
+                        <span class="info-line">· {{ port }}</span>
                     {% else %}
                         <span class="ok-line">+ {{ port }}</span>
                     {% endif %}

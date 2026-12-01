@@ -524,3 +524,28 @@ def test_deauth_target_keyboard_interrupt_reports_total_and_stops_hopper(monkeyp
 
     assert events == [("init", IFACE), "start", "sendp", "sendp", "interrupt", "stop"]
     assert "Stopped. 2 frames total." in output.export_text()
+
+
+@pytest.mark.parametrize("bad_iface", ["../etc/passwd", "-i", "wlan0/../../x", ""])
+def test_deauth_and_monitor_check_reject_unsafe_iface_names(monkeypatch, output, bad_iface):
+    warnings = []
+    monkeypatch.setattr(deauther.log, "warning", lambda msg, *a: warnings.append(msg % a if a else msg))
+    monkeypatch.setattr(deauther, "_SCAPY_OK", True)
+    monkeypatch.setattr(deauther, "check_root", lambda: True)
+    # Autouse forbids open() and subprocess.run; neither may be touched.
+    assert deauther._check_monitor_mode(bad_iface) is False
+    deauther.deauth_target(TARGET_MAC, BSSID, bad_iface, count=1)
+    assert "Invalid interface" in output.export_text()
+    assert any("deauth rejected: invalid interface" in w for w in warnings)
+
+
+def test_deauth_target_emits_start_and_stop_audit_logs(monkeypatch, ready_monitor):
+    infos = []
+    monkeypatch.setattr(deauther.log, "info", lambda msg, *a: infos.append(msg % a if a else msg))
+    monkeypatch.setattr(deauther, "_build_deauth", lambda _t, _b: object())
+    monkeypatch.setattr(deauther, "sendp", lambda _f, **_kw: None, raising=False)
+
+    deauther.deauth_target(TARGET_MAC, BSSID, IFACE, count=3, interval=0, channel=6)
+
+    assert any("deauth started" in m and TARGET_MAC in m and "channel=6" in m for m in infos)
+    assert any("deauth stopped" in m and "sent=3" in m for m in infos)

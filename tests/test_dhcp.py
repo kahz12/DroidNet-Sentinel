@@ -101,6 +101,7 @@ def test_device_chosen_text_is_cleaned():
     ("android-dhcp-8.1.0", ANDROID_PRL, "Android 8.1.0"),
     ("MSFT 5.0", WINDOWS_PRL, "Windows"),
     ("dhcpcd-9.4.1:Linux-6.1.21-v8+:aarch64:Raspberry Pi", (1, 3, 6), "Linux (Raspberry Pi)"),
+    ("dhcpcd-9.4.1:Linux-6.1:x86_64:", (1, 3, 6), "Linux"),
     ("dhcpcd-10.0.6:Linux-6.8.0:x86_64", (1, 3, 6), "Linux"),
     ("dhcpcd-5.5.6", (1, 3, 6), "Linux"),
     ("udhcp 1.36.1", (1, 3, 6, 12, 15), "Embedded Linux"),
@@ -335,3 +336,12 @@ def test_scan_session_starts_and_stops_the_listener(monkeypatch):
     monkeypatch.setattr(sentinel, "_run_sentinel_loop", lambda *a: events.append("loop"))
     sentinel.run_sentinel(interactive=True)
     assert events == ["start", "loop", "stop"]
+
+
+def test_listener_start_is_idempotent(listening):
+    listener, _ = listening
+    first_sock = listener._sock
+    first_thread = listener._thread
+    assert listener.start() is True
+    assert listener._sock is first_sock
+    assert listener._thread is first_thread
