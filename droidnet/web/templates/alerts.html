@@ -98,4 +98,34 @@
         <a href="{{ url_for('help_page') }}#cve-alerts">How CVE alerts work</a>
     </div>
 {% endif %}
+
+{% if exploits %}
+<section id="exploits" class="sub-section">
+    <div class="page-header">
+        <h2>Public exploits (Hunter / Exploit-DB)</h2>
+        <p>Known public exploit entries matched against detected services.</p>
+    </div>
+    <div class="table-wrap">
+    <table class="alerts">
+        <thead>
+            <tr><th>ID</th><th>Published</th><th>Exploit title</th>
+                <th>Host</th><th>Service</th><th>Source</th></tr>
+        </thead>
+        <tbody>
+        {% for ex in exploits %}
+            <tr class="main">
+                <td class="mono">{% if ex.href %}<a href="{{ ex.href }}" target="_blank" rel="noopener noreferrer">{{ ex.edb_id }}</a>{% else %}{{ ex.edb_id }}{% endif %}</td>
+                <td class="mono sub">{{ ex.date_published or '—' }}</td>
+                <td>{{ ex.title }}{% if not ex.href and ex.path %}<div class="mono sub">{{ ex.path }}</div>{% endif %}</td>
+                <td class="mono"><a href="{{ url_for('alerts_page', network=ex.network, ip=ex.ip) }}#exploits">{{ ex.ip }}</a>
+                    <div class="sub">{{ ex.network }}</div></td>
+                <td>{{ ex.service }}</td>
+                <td><span class="tag">{{ ex.source }}</span></td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+</section>
+{% endif %}
 {% endblock %}

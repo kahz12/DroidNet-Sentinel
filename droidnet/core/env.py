@@ -86,6 +86,7 @@ def display_capabilities(env_state: dict) -> None:
     has_nmap     = has("nmap", False)
     has_arpspoof = has("arpspoof", False)
     has_iw       = has("iw", False)
+    has_wifi_tool = has_iw or has("nmcli", False) or has("termux-wifi-scaninfo", False)
     has_scapy    = bool(env_state.get("scapy_available", False))
 
     hunter = "ok" if has("searchsploit", False) else "degraded"
@@ -121,6 +122,9 @@ def display_capabilities(env_state: dict) -> None:
         ("Sentinel (Network scan)",
          "ok" if has_nmap else "missing",
          "" if has_nmap else "Requires nmap"),
+        ("Wi-Fi Recon (802.11 audit)",
+         "ok" if has_wifi_tool else "missing",
+         "" if has_wifi_tool else "Requires iw or nmcli"),
         ("Hunter (Exploit lookup)",    hunter,   hunter_note),
         ("CVE Watcher (NVD lookup)",   "ok",     ""),
         ("Dashboard (Command Center)", "ok",     ""),

@@ -146,3 +146,21 @@ def test_vulners_key_is_redacted_from_network_errors(monkeypatch, out):
     assert hunter._hunt_exploits_vulners("vsftpd 2.3.4", KEY) is None
     text = out()
     assert KEY not in text and "<redacted>" in text
+
+
+def test_run_hunter_persists_exploits_and_elevates_host_risk(monkeypatch, sources, out):
+    monkeypatch.setattr(hunter, "_searchsploit_path", lambda: "/usr/bin/searchsploit")
+    sources["local"].return_value = [
+        {"Title": "dnsmasq 2.85 - PoC", "Path": "exploits/linux/remote/49757.py", "Date_Published": "2021-04-12"},
+    ]
+    scan_id = db.save_scan("lab", "20261129_120000", {"192.0.2.1": ["53/tcp open domain dnsmasq 2.85"]})
+    assert db.get_scan_diff(scan_id)["risks"]["192.0.2.1"] == "MEDIUM"
+
+    found = hunter.run_hunter()
+    assert len(found) == 1
+    stored = db.list_exploit_alerts(network="lab", ip="192.0.2.1")
+    assert len(stored) == 1
+    assert stored[0]["edb_id"] == "EDB-49757"
+    assert stored[0]["source"] == "searchsploit"
+    # Public exploit automatically elevates host risk from MEDIUM to CRITICAL.
+    assert db.get_scan_diff(scan_id)["risks"]["192.0.2.1"] == "CRITICAL"

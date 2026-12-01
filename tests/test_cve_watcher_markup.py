@@ -76,6 +76,23 @@ def test_tables_render_cells_literally_but_keep_own_styles(out):
     assert "HIGH" in text and "[red]HIGH" not in text
 
 
+def test_cve_table_drops_impact_column_on_narrow_terminals(monkeypatch):
+    rec = Console(file=io.StringIO(), record=True, width=100, color_system=None)
+    monkeypatch.setattr(cve, "console", rec)
+    monkeypatch.setattr(cve, "rprint", rec.print)
+    cve.display_cve_table([{
+        "cve_id": "CVE-2016-8863", "severity": "CRITICAL", "score": 9.8,
+        "service": "Portable SDK for UPnP devices 1.6.19", "ips": ["192.0.2.1"],
+        "impact": "UNIQUE-IMPACT-TEXT", "match_type": "cpe",
+    }])
+    text = rec.export_text()
+    assert "CVE-2016-8863" in text
+    assert "UNIQUE-IMPACT-TEXT" not in text
+    assert "Impact details hidden on narrow terminals" in text
+    # No row explodes into dozens of wrapped lines.
+    assert len(text.splitlines()) < 20
+
+
 @pytest.mark.parametrize("outcome", ["network_error", "bad_json", "backoff", "other_status"])
 def test_nvd_messages_escape_label_and_error(out, monkeypatch, outcome):
     label = "q[/x]"

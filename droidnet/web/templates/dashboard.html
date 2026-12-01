@@ -75,6 +75,10 @@
                     {% if cves %}
                     <a class="badge badge-cve {{ severity_class.get(cves.worst, 'r-unknown') }}" href="{{ url_for('alerts_page', network=scan.network, ip=ip) }}" title="Known CVE alerts for this host">{{ cves.count }} CVE{{ 's' if cves.count != 1 }}</a>
                     {% endif %}
+                    {% set exp_count = (exploit_hosts or {}).get((scan.network, ip)) %}
+                    {% if exp_count %}
+                    <a class="badge badge-cve r-critical" href="{{ url_for('alerts_page', network=scan.network, ip=ip) }}#exploits" title="Public exploits matched by Hunter">{{ exp_count }} exploit{{ 's' if exp_count != 1 }}</a>
+                    {% endif %}
                 </div>
 
                 {% set ident = (scan.identities or {}).get(ip) %}

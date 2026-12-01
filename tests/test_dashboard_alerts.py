@@ -208,3 +208,33 @@ def test_alerts_page_avoids_full_summary_query(client, alerts, monkeypatch):
     filtered_html = page(client, "/alerts", network=OFFICE)
     assert HOME in filtered_html and OFFICE in filtered_html
 
+
+def test_exploits_render_on_dashboard_alerts_and_api_with_safe_links(client):
+    db.save_scan(HOME, "20261129_120000", {ROUTER: ["53/tcp open domain dnsmasq 2.85"]})
+    db.save_exploit_alert(
+        edb_id="EDB-49757", title="<b>dnsmasq PoC</b>",
+        path="https://www.exploit-db.com/exploits/49757",
+        date_published="2021-04-12", service="dnsmasq 2.85",
+        ip=ROUTER, network=HOME, source="exploitdb",
+    )
+    db.save_exploit_alert(
+        edb_id="LOCAL-1", title="local exploit",
+        path="javascript:alert(1)",
+        date_published="2020-01-01", service="dnsmasq 2.85",
+        ip=ROUTER, network=HOME, source="searchsploit",
+    )
+
+    dash_html = page(client, "/")
+    assert "2 exploits" in dash_html
+    assert "#exploits" in dash_html
+
+    alerts_html = page(client, "/alerts", network=HOME, ip=ROUTER)
+    assert "<b>dnsmasq PoC</b>" not in alerts_html
+    assert "&lt;b&gt;dnsmasq PoC&lt;/b&gt;" in alerts_html
+    assert 'href="https://www.exploit-db.com/exploits/49757"' in alerts_html
+    assert 'href="javascript:alert(1)"' not in alerts_html
+
+    api_data = client.get("/api/exploits", query_string={"network": HOME, "ip": ROUTER}).get_json()
+    assert len(api_data) == 2
+    assert dash.app.test_client().get("/api/exploits").status_code == 302
+

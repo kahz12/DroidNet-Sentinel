@@ -13,7 +13,16 @@ from rich.console import Console
 from droidnet.cli import args as cli
 from droidnet.cli import menu
 from droidnet.core import database
-from droidnet.modules import cve_watcher, deauther, hunter, sentinel, spoofer
+from droidnet.modules import (
+    auditor,
+    cve_watcher,
+    deauther,
+    exporter,
+    hunter,
+    sentinel,
+    spoofer,
+    wifi_recon,
+)
 from droidnet.web import dashboard
 
 MAC   = "AA:BB:CC:DD:EE:FF"
@@ -47,6 +56,9 @@ def calls(monkeypatch):
     monkeypatch.setattr(menu,           "show_guard_log",        recorder("show_guard_log"))
     monkeypatch.setattr(spoofer,        "poison",                recorder("poison"))
     monkeypatch.setattr(deauther,       "deauth_target",         recorder("deauth_target"))
+    monkeypatch.setattr(wifi_recon,     "run_wifi_recon",        recorder("run_wifi_recon"))
+    monkeypatch.setattr(auditor,        "run_full_audit",        recorder("run_full_audit"))
+    monkeypatch.setattr(exporter,       "export_audit_report",   recorder("export_audit_report"))
     monkeypatch.setattr(database,       "purge_old_scans",       recorder("purge", result=3))
     monkeypatch.setattr(cli, "check_root",        lambda: True)
     monkeypatch.setattr(cli, "get_default_iface", lambda: "wlan7")
@@ -85,9 +97,27 @@ def test_parse_args_sets_the_log_level_from_the_verbosity_flags(monkeypatch, fla
 @pytest.mark.parametrize("argv, expected", [
     (["scan"],                 [("run_sentinel", (), {"interactive": True,  "auto_cut": False})]),
     (["scan", "--auto-cut"],   [("run_sentinel", (), {"interactive": True,  "auto_cut": True})]),
+    (["scan", "--profile", "standard", "--target", "10.0.0.1"],
+     [("run_sentinel", (), {"interactive": True, "auto_cut": False,
+                            "profile": "standard", "target": "10.0.0.1"})]),
     (["daemon"],               [("run_sentinel", (), {"interactive": False, "auto_cut": False})]),
     (["daemon", "--auto-cut"], [("run_sentinel", (), {"interactive": False, "auto_cut": True})]),
+    (["daemon", "--profile", "deep"],
+     [("run_sentinel", (), {"interactive": False, "auto_cut": False, "profile": "deep"})]),
     (["hunt"],                 [("run_hunter", (), {})]),
+    (["wifi"],                 [("run_wifi_recon", (), {"iface": None})]),
+    (["wifi", "--iface", "wlan1"], [("run_wifi_recon", (), {"iface": "wlan1"})]),
+    (["audit"],
+     [("run_full_audit", (), {"profile": "standard", "target": None,
+                              "allow_public": False, "all_time_cve": True,
+                              "export_format": "both"})]),
+    (["audit", "--profile", "deep", "--target", "192.168.1.1", "--recent-cve", "--format", "all"],
+     [("run_full_audit", (), {"profile": "deep", "target": "192.168.1.1",
+                              "allow_public": False, "all_time_cve": False,
+                              "export_format": "all"})]),
+    (["export"],               [("export_audit_report", (), {"fmt": "both", "scan_id": None})]),
+    (["export", "--format", "html", "--scan-id", "42"],
+     [("export_audit_report", (), {"fmt": "html", "scan_id": 42})]),
     (["dashboard"],            _LOOPBACK),
     (["dashboard", "--expose"], _EXPOSED),
     (["reports"],              [("list_reports", (), {})]),
@@ -186,3 +216,13 @@ def test_attacks_refuse_to_start_without_root(calls, out, monkeypatch, argv):
     assert calls == []
     # The marker must survive Rich markup: "[x]" would be parsed as a tag.
     assert "[✗] Root privileges required." in out()
+
+
+def test_audit_reports_validation_errors_cleanly(out, monkeypatch):
+    monkeypatch.setattr(
+        auditor,
+        "run_full_audit",
+        lambda **kw: (_ for _ in ()).throw(ValueError("Non-private target rejected")),
+    )
+    assert dispatch("audit", "--target", "8.8.8.8") is True
+    assert "[✗] Non-private target rejected" in out()

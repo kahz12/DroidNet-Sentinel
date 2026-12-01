@@ -15,7 +15,16 @@ from rich.console import Console
 
 from droidnet.cli import menu
 from droidnet.core import env, risk
-from droidnet.modules import cve_watcher, deauther, hunter, sentinel, spoofer
+from droidnet.modules import (
+    auditor,
+    cve_watcher,
+    deauther,
+    exporter,
+    hunter,
+    sentinel,
+    spoofer,
+    wifi_recon,
+)
 from droidnet.web import dashboard
 
 MAC   = "AA:BB:CC:DD:EE:FF"
@@ -59,6 +68,10 @@ def calls(monkeypatch):
     monkeypatch.setattr(dashboard.app, "run",                   recorder("app.run"))
     monkeypatch.setattr(spoofer,       "poison",                recorder("poison"))
     monkeypatch.setattr(deauther,      "deauth_target",         recorder("deauth_target"))
+    monkeypatch.setattr(wifi_recon,    "run_wifi_recon",        recorder("run_wifi_recon"))
+    monkeypatch.setattr(wifi_recon,    "get_associated_ap_hint", lambda *a, **k: None)
+    monkeypatch.setattr(auditor,       "run_full_audit",        recorder("run_full_audit"))
+    monkeypatch.setattr(exporter,      "export_audit_report",   recorder("export_audit_report"))
     monkeypatch.setattr(menu, "check_root",        lambda: True)
     monkeypatch.setattr(menu, "get_default_iface", lambda: "wlan7")
     return log
@@ -137,15 +150,18 @@ def test_risk_help_names_every_port_the_engine_rates():
 # ── main loop ──────────────────────────────────────────────────────
 
 _ACTIONS = {
-    "1": "_run_sentinel_interactive",
-    "2": "_run_sentinel_daemon",
-    "3": "_run_hunter",
-    "4": "_run_cve_watcher",
-    "5": "_run_dashboard",
-    "6": "_run_spoofer_interactive",
-    "7": "_run_deauther_interactive",
-    "8": "list_reports",
-    "9": "_show_help",
+    "1":  "_run_sentinel_interactive",
+    "2":  "_run_sentinel_daemon",
+    "3":  "_run_hunter",
+    "4":  "_run_cve_watcher",
+    "5":  "_run_dashboard",
+    "6":  "_run_spoofer_interactive",
+    "7":  "_run_deauther_interactive",
+    "8":  "list_reports",
+    "9":  "_show_help",
+    "10": "_run_wifi_recon",
+    "11": "_run_full_audit",
+    "12": "_run_export_report",
 }
 
 
@@ -331,3 +347,24 @@ def test_an_unreadable_report_still_gets_a_row(screen, monkeypatch, tmp_path):
     (tmp_path / "broken.json").write_text("{not json")
     menu.list_reports()
     assert "broken.json" in screen()
+
+
+# ── Wi-Fi recon, full audit and export wrappers ───────────────────
+
+def test_wifi_recon_wrapper_runs(calls):
+    menu._run_wifi_recon()
+    assert calls == [("run_wifi_recon", (), {})]
+
+
+@pytest.mark.parametrize("answer, expected", [("", "standard"), ("deep", "deep")])
+def test_full_audit_wrapper_asks_for_profile(screen, keys, calls, answer, expected):
+    keys(answer)
+    menu._run_full_audit()
+    assert calls == [("run_full_audit", (), {"profile": expected})]
+
+
+@pytest.mark.parametrize("answer, expected", [("", "both"), ("html", "html")])
+def test_export_report_wrapper_asks_for_format(screen, keys, calls, answer, expected):
+    keys(answer)
+    menu._run_export_report()
+    assert calls == [("export_audit_report", (), {"fmt": expected})]

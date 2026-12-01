@@ -109,7 +109,9 @@ a.badge:hover { opacity: 0.8; }
 .container { max-width: 1320px; margin: 0 auto; padding: 24px 28px 60px; }
 .page-header { margin-bottom: 22px; }
 .page-header h1 { font-size: 1.5rem; font-weight: 700; }
+.page-header h2 { font-size: 1.2rem; font-weight: 700; }
 .page-header p  { color: var(--text-mut); margin-top: 4px; font-size: 0.92rem; }
+.sub-section { margin-top: 32px; }
 
 .card {
     background: var(--bg-card);

@@ -59,6 +59,12 @@ def test_sentinel_requires_nmap_and_cve_watcher_is_listed(monkeypatch):
     assert _module_line(_probe(monkeypatch), "CVE Watcher") == (
         "+ CVE Watcher (NVD lookup)"
     )
+    assert _module_line(_probe(monkeypatch, iw=True), "Wi-Fi Recon") == (
+        "+ Wi-Fi Recon (802.11 audit)"
+    )
+    assert _module_line(_probe(monkeypatch, iw=False, nmcli=False), "Wi-Fi Recon") == (
+        "x Wi-Fi Recon (802.11 audit) (Requires iw or nmcli)"
+    )
 
 
 def test_spoofer_reports_scapy_fallback_as_degraded(monkeypatch):

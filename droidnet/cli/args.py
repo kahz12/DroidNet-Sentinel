@@ -2,11 +2,14 @@
 CLI for DroidNet Sentinel.
 
 Subcommands (preferred):
-    python main.py scan [--auto-cut]
-    python main.py daemon [--auto-cut]
+    python main.py audit [--profile PROFILE] [--target TARGET] [--format FMT]
+    python main.py wifi [--iface IFACE]
+    python main.py scan [--auto-cut] [--profile PROFILE] [--target TARGET]
+    python main.py daemon [--auto-cut] [--profile PROFILE]
     python main.py hunt
     python main.py dashboard [--expose]
     python main.py reports
+    python main.py export [--format FMT] [--scan-id ID]
     python main.py guard-log [--limit N]
     python main.py cve [--all-time]
     python main.py spoof <VICTIM_IP> <GATEWAY_IP> [--iface IFACE]
@@ -76,10 +79,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan",   help="One-shot network scan")
     p_scan.add_argument("--auto-cut", action="store_true",
                         help="Run an ARP cut on hosts marked as untrusted.")
+    p_scan.add_argument("--profile", choices=("quick", "standard", "deep"), default=None,
+                        help="Scan depth: quick (top 100 + IoT), standard (top 1000 + NSE),\n"
+                             "or deep (+ 1-1024 + curated UDP as root + NSE).")
+    p_scan.add_argument("--target", default=None,
+                        help="Target IP, comma-separated IPs, or CIDR (private ranges by default).")
+    p_scan.add_argument("--allow-public", action="store_true",
+                        help="Allow scanning non-private IPv4 addresses with --target.")
 
     p_daemon = sub.add_parser("daemon", help="Daemon mode (continuous scanning)")
     p_daemon.add_argument("--auto-cut", action="store_true",
                           help="Run an ARP cut on hosts marked as untrusted.")
+    p_daemon.add_argument("--profile", choices=("quick", "standard", "deep"), default=None,
+                          help="Scan depth: quick, standard or deep.")
 
     sub.add_parser("hunt", help="Look up exploits for the latest scan")
 
@@ -97,6 +109,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cve.add_argument("--all-time", action="store_true",
                        help="Full audit: match the detected versions against CVEs of any\n"
                             "publication date, not only those from the last 120 days.")
+
+    p_wifi = sub.add_parser("wifi", help="Audit 802.11 Wi-Fi security posture")
+    p_wifi.add_argument("--iface", default=None,
+                        help="Wireless interface (default: active route interface).")
+
+    p_audit = sub.add_parser("audit", help="Full audit (Wi-Fi + scan + CVE + Hunter + export)")
+    p_audit.add_argument("--profile", choices=("quick", "standard", "deep"), default="standard",
+                         help="Scan depth (default: standard).")
+    p_audit.add_argument("--target", default=None,
+                         help="Target IP, comma-separated IPs, or CIDR (private ranges by default).")
+    p_audit.add_argument("--allow-public", action="store_true",
+                         help="Allow scanning non-private IPv4 addresses with --target.")
+    p_audit.add_argument("--recent-cve", action="store_true",
+                         help="Only match CVEs from the last 120 days (default: all-time).")
+    p_audit.add_argument("--format", choices=("both", "html", "md", "json", "all"),
+                         default="both",
+                         help="Report format to export (default: both = HTML + Markdown).")
+
+    p_export = sub.add_parser("export", help="Export an audit report (HTML/Markdown/JSON)")
+    p_export.add_argument("--format", choices=("both", "html", "md", "json", "all"),
+                          default="both",
+                          help="Output format (default: both = HTML + Markdown).")
+    p_export.add_argument("--scan-id", type=int, default=None,
+                          help="Scan ID to export (default: latest scan).")
 
     p_spoof = sub.add_parser("spoof", help="ARP-spoof a single IP")
     p_spoof.add_argument("victim",  metavar="VICTIM_IP")
@@ -134,14 +170,35 @@ def parse_args() -> argparse.Namespace:
 #  Dispatch
 # ══════════════════════════════════════════════════════════════════
 
-def _run_scan(auto_cut: bool) -> None:
+def _run_scan(
+    auto_cut: bool,
+    profile: str | None = None,
+    target: str | None = None,
+    allow_public: bool = False,
+) -> None:
+    from droidnet.core.markup import esc
     from droidnet.modules.sentinel import run_sentinel
-    run_sentinel(interactive=True, auto_cut=auto_cut)
+
+    kwargs: dict = {"interactive": True, "auto_cut": auto_cut}
+    if profile:
+        kwargs["profile"] = profile
+    if target:
+        kwargs["target"] = target
+    if allow_public:
+        kwargs["allow_public"] = True
+    try:
+        run_sentinel(**kwargs)
+    except ValueError as exc:
+        rprint(f"[red][✗] {esc(exc)}[/red]")
 
 
-def _run_daemon(auto_cut: bool) -> None:
+def _run_daemon(auto_cut: bool, profile: str | None = None) -> None:
     from droidnet.modules.sentinel import run_sentinel
-    run_sentinel(interactive=False, auto_cut=auto_cut)
+
+    kwargs: dict = {"interactive": False, "auto_cut": auto_cut}
+    if profile:
+        kwargs["profile"] = profile
+    run_sentinel(**kwargs)
 
 
 def _run_hunt() -> None:
@@ -169,6 +226,41 @@ def _run_guard_log(limit: int) -> None:
 def _run_cve(all_time: bool = False) -> None:
     from droidnet.modules.cve_watcher import run_cve_watcher
     run_cve_watcher(days_back=None if all_time else 120, show_history=True)
+
+
+def _run_wifi(iface: str | None = None) -> None:
+    from droidnet.modules.wifi_recon import run_wifi_recon
+    run_wifi_recon(iface=iface)
+
+
+def _run_audit(
+    profile: str = "standard",
+    target: str | None = None,
+    allow_public: bool = False,
+    recent_cve: bool = False,
+    fmt: str = "both",
+) -> None:
+    from droidnet.core.markup import esc
+    from droidnet.modules.auditor import run_full_audit
+    try:
+        run_full_audit(
+            profile=profile,
+            target=target,
+            allow_public=allow_public,
+            all_time_cve=not recent_cve,
+            export_format=fmt,
+        )
+    except ValueError as exc:
+        rprint(f"[red][✗] {esc(exc)}[/red]")
+
+
+def _run_export(fmt: str = "both", scan_id: int | None = None) -> None:
+    from droidnet.core.markup import esc
+    from droidnet.modules.exporter import export_audit_report
+    try:
+        export_audit_report(fmt=fmt, scan_id=scan_id)
+    except ValueError as exc:
+        rprint(f"[red][✗] {esc(exc)}[/red]")
 
 
 def _run_spoof(victim: str, gateway: str, iface: str | None) -> bool:
@@ -215,10 +307,11 @@ def handle_args(args: argparse.Namespace) -> bool:
     # ── Subcommand path (preferred) ──────────────────────────────
     cmd = getattr(args, "cmd", None)
     if cmd == "scan":
-        _run_scan(args.auto_cut)
+        _run_scan(args.auto_cut, profile=args.profile,
+                  target=args.target, allow_public=args.allow_public)
         return True
     if cmd == "daemon":
-        _run_daemon(args.auto_cut)
+        _run_daemon(args.auto_cut, profile=args.profile)
         return True
     if cmd == "hunt":
         _run_hunt()
@@ -234,6 +327,21 @@ def handle_args(args: argparse.Namespace) -> bool:
         return True
     if cmd in ("cve", "cve-watch"):
         _run_cve(args.all_time)
+        return True
+    if cmd == "wifi":
+        _run_wifi(args.iface)
+        return True
+    if cmd == "audit":
+        _run_audit(
+            profile=args.profile,
+            target=args.target,
+            allow_public=args.allow_public,
+            recent_cve=args.recent_cve,
+            fmt=args.format,
+        )
+        return True
+    if cmd == "export":
+        _run_export(fmt=args.format, scan_id=args.scan_id)
         return True
     if cmd == "spoof":
         return _run_spoof(args.victim, args.gateway, args.iface)

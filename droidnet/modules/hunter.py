@@ -22,6 +22,7 @@ Sources, in order of preference:
 """
 
 import json
+import re
 import shutil
 import subprocess
 
@@ -31,10 +32,16 @@ from rich.console   import Console
 from rich.table     import Table
 
 from droidnet import config
-from droidnet.core.database import init_db, get_latest_scan_with_services
+from droidnet.core.database import (
+    batch_transaction,
+    get_latest_scan_with_services,
+    init_db,
+    refresh_scan_host_risks,
+    save_exploit_alert,
+)
 from droidnet.core.markup import esc
 from droidnet.modules import exploitdb
-from droidnet.modules.cve_watcher import parse_service_info
+from droidnet.modules.cpe_catalog import parse_service_info
 
 console = Console()
 
@@ -182,18 +189,37 @@ def hunt_exploits(query: str) -> list[dict] | None:
     return results
 
 
-def run_hunter() -> None:
+_EDB_ID_RE = re.compile(r"(?:EDB-ID:|/exploits/|/)(\d{2,7})(?:\.[A-Za-z0-9]+)?$", re.IGNORECASE)
+
+
+def _extract_edb_id(exploit: dict) -> str:
+    """Derive a stable identifier for an Exploit-DB / Vulners hit."""
+    for key in ("EDB-ID", "id"):
+        raw = str(exploit.get(key) or "").strip()
+        if raw:
+            return raw
+    path = str(exploit.get("Path") or "").strip()
+    match = _EDB_ID_RE.search(path)
+    if match:
+        return f"EDB-{match.group(1)}"
+    return path or str(exploit.get("Title") or "unknown")[:80]
+
+
+def _active_source_label() -> str:
+    if _searchsploit_path():
+        return "searchsploit"
+    if config.VULNERS_API_KEY:
+        return "vulners"
+    return "exploitdb"
+
+
+def run_hunter(scan: dict | None = None) -> list[dict]:
     """
     Main Hunter entry point.
 
-    Loads the newest scan with detected services, iterates over each scanned
-    host and service, queries Exploit-DB, and prints results to the terminal.
-
-    The scan comes from the history database, not from the JSON files under
-    reports/, so Hunter and CVE Watcher always analyse the same scan. The
-    newest JSON file by modification time is not a reliable "latest scan":
-    copying or touching an old report changes it, and the newest scan may
-    have found no service to look up at all.
+    Loads *scan* (or the newest scan with detected services from the history
+    database), queries Exploit-DB for each service, persists every hit into
+    ``exploit_alerts``, refreshes composite host risks, and renders tables.
     """
     _EXPLOIT_CACHE.clear()
     rprint("[bold red][☠][/bold red] Starting DroidNet Hunter module...")
@@ -203,23 +229,23 @@ def run_hunter() -> None:
                   "the Exploit-DB catalogue (downloaded once, then searched offline)")
         rprint(f"[yellow][!] searchsploit not found in PATH; using {source}.[/yellow]")
 
-    # Hunter may be the first thing run on a fresh install, before any scan
-    # has created the schema (idempotent).
     init_db()
-    scan = get_latest_scan_with_services()
+    if scan is None:
+        scan = get_latest_scan_with_services()
     if not scan:
         rprint("[yellow][-] No scans with detected services found. Run Sentinel first.[/yellow]")
-        return
+        return []
 
-    # The network name is the SSID, which any nearby access point can choose.
-    rprint(f"[*] Analysing scan from [bold white]{esc(scan['network'])}[/bold white] "
-           f"(ID: {scan['id']}, {esc(scan['scan_time'])})")
+    network = scan["network"]
+    scan_id = scan.get("id")
+    source_label = _active_source_label()
+
+    rprint(f"[*] Analysing scan from [bold white]{esc(network)}[/bold white] "
+           f"(ID: {scan_id}, {esc(scan.get('scan_time', ''))})")
+
+    persisted: list[dict] = []
 
     for ip, services in scan["targets"].items():
-        # Markers ("Shield intact", "Error: ...") and port lines without a
-        # product banner ("8008/tcp open http") give nothing to look up; a
-        # host with only those is skipped rather than listed with no queries.
-        # The same product on two ports is looked up once.
         queries = [q for q in dict.fromkeys(clean_service_name(raw) for raw in services)
                    if q and len(q) >= 4]
         if not queries:
@@ -237,9 +263,6 @@ def run_hunter() -> None:
                 table.add_column("Exploit Title", style="white")
                 table.add_column("Path / EDB-ID", style="dim",   justify="right")
 
-                # Exploit-DB, Vulners and catalogue fields are external data,
-                # and table cells are parsed as markup. A null field from an
-                # API falls back to a label instead of rendering "None".
                 for ex in exploits[:5]:
                     table.add_row(
                         esc(ex.get("Date_Published") or "—"),
@@ -251,10 +274,41 @@ def run_hunter() -> None:
 
                 if len(exploits) > 5:
                     rprint(f"  [dim]... and {len(exploits) - 5} more exploits hidden.[/dim]")
+
+                for ex in exploits:
+                    persisted.append({
+                        "edb_id":         _extract_edb_id(ex),
+                        "title":          str(ex.get("Title") or "Unknown"),
+                        "path":           str(ex.get("Path") or ""),
+                        "date_published": str(ex.get("Date_Published") or "") or None,
+                        "service":        query,
+                        "ip":             ip,
+                        "network":        network,
+                        "source":         source_label,
+                    })
             elif exploits is None:
                 rprint("[yellow]Exploit lookup failed; result unknown.[/yellow]")
             else:
                 rprint("  [dim][-] No verified public exploits.[/dim]")
+
+    if persisted:
+        with batch_transaction():
+            for item in persisted:
+                save_exploit_alert(
+                    edb_id=item["edb_id"],
+                    title=item["title"],
+                    path=item["path"],
+                    date_published=item["date_published"],
+                    service=item["service"],
+                    ip=item["ip"],
+                    network=item["network"],
+                    source=item["source"],
+                    scan_id=scan_id,
+                )
+            if isinstance(scan_id, int):
+                refresh_scan_host_risks(scan_id)
+
+    return persisted
 
 
 if __name__ == "__main__":

@@ -103,9 +103,9 @@ def _stub_scan_pipeline(monkeypatch, metadata, scan_results, order=None):
         return Mock(side_effect=_inner)
 
     stubs = SimpleNamespace(
-        ping_sweep=_wrap("ping_sweep", lambda ip, ex: dict(metadata)),
+        ping_sweep=_wrap("ping_sweep", lambda ip, ex, *a, **kw: dict(metadata)),
         identify_devices=_wrap("identify_devices", lambda meta, ip: None),
-        deep_scan=_wrap("deep_scan", lambda ips: dict(scan_results)),
+        deep_scan=_wrap("deep_scan", lambda ips, *a, **kw: dict(scan_results)),
         add_dhcp_fingerprints=_wrap("add_dhcp_fingerprints", lambda meta, dhcp: None),
         save_report=_wrap("save_report", lambda ssid, res, meta=None: None),
         save_scan=_wrap("save_scan", lambda ssid, ts, res, meta=None: 1),
@@ -844,8 +844,8 @@ def test_daemon_skips_redundant_alert_when_unchanged_and_alerts_on_diff(monkeypa
         {"192.0.2.20": ["Shield intact"]},
         {"192.0.2.20": ["Shield intact"], "192.0.2.30": ["80/tcp open http"]},
     ])
-    monkeypatch.setattr(sentinel, "ping_sweep", lambda ip, ex: next(sweeps))
-    monkeypatch.setattr(sentinel, "deep_scan", lambda ips: next(scans))
+    monkeypatch.setattr(sentinel, "ping_sweep", lambda ip, ex, *a, **kw: next(sweeps))
+    monkeypatch.setattr(sentinel, "deep_scan", lambda ips, *a, **kw: next(scans))
 
     alerts = []
     monkeypatch.setattr(sentinel, "send_alert", lambda **kw: alerts.append(kw))

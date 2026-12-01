@@ -51,23 +51,50 @@ def test_cpe_version_and_vendor(product, version, expected):
     ("Elasticsearch REST API", "elastic:elasticsearch"),
     ("Samba smbd",             "samba:samba"),
     ("ISC BIND",               "isc:bind"),
+    # Newly mapped router, IoT and pentest services.
+    ("Apache Tomcat",          "apache:tomcat"),
+    ("Apache Tomcat httpd",    "apache:tomcat"),
+    ("Dropbear sshd",          "dropbear_ssh_project:dropbear_ssh"),
+    ("BusyBox httpd",          "busybox:busybox"),
+    ("BusyBox telnetd",        "busybox:busybox"),
+    ("mini_httpd",             "acme:mini_httpd"),
+    ("Eclipse Mosquitto",      "eclipse:mosquitto"),
+    ("Net-SNMP snmpd",         "net-snmp:net-snmp"),
+    ("Jenkins",                "jenkins:jenkins"),
+    ("Eclipse Jetty",          "eclipse:jetty"),
 ])
 def test_nmap_product_strings_map_to_cpe(product, vendor_product):
     assert build_cpe_name(product, "1.2.3") == cpe(vendor_product, "1.2.3")
 
 
+def test_os_part_cpe_for_router_firmware():
+    assert build_cpe_name("MikroTik RouterOS", "7.14") == (
+        "cpe:2.3:o:mikrotik:routeros:7.14:*:*:*:*:*:*:*"
+    )
+
+
+def test_parse_service_info_ignores_nse_suffix():
+    from droidnet.modules.cve_watcher import parse_service_info
+
+    # Port line with product + NSE suffix keeps product/version cleanly.
+    info = parse_service_info("21/tcp open ftp vsftpd 3.0.3 [nse: ftp-anon: Anonymous FTP login allowed]")
+    assert info == {
+        "port": "21/tcp", "proto": "ftp",
+        "product": "vsftpd", "version": "3.0.3", "raw": "vsftpd 3.0.3",
+    }
+    # Bare port line with only NSE suffix must not be mistaken for a product banner.
+    assert parse_service_info("80/tcp open http [nse: http-title: Archer C6]") is None
+
+
 @pytest.mark.parametrize("product", [
     # Different products that share a vendor word: they must never borrow
     # another product's CPE (that would be a confident false match).
-    "Apache Tomcat",
-    "Apache Tomcat httpd",
     "Apache ActiveMQ",
     "Apache Stronghold httpd",
     "Elasticsearch Kibana",
     "Dovecot Pigeonhole sieve",
     "Postfix Greylist Daemon",
     "MySQL cluster management server",
-    "Dropbear sshd",
 ])
 def test_other_products_are_not_mapped(product):
     assert build_cpe_name(product, "1.2.3") is None

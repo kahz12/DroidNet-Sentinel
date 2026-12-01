@@ -1,20 +1,19 @@
 """
 Single source of truth for host risk classification.
 
-A host's risk is derived from the set of its open TCP ports:
+A host's base risk is derived from its open ports plus high-confidence service
+or NSE misconfiguration signals:
 
-    CRITICAL → at least one port in _CRITICAL  (FTP/Telnet/SMB/RDP)
-    MEDIUM   → at least one port in _MEDIUM   (HTTP/DNS/SSDP/NFS)
+    CRITICAL → FTP/Telnet/SMB/NetBIOS/RDP, or confirmed critical exposure
+               (ADB over TCP, unauthenticated Docker API, anonymous FTP/MQTT)
+    MEDIUM   → HTTP/DNS/SSDP/NFS/MQTT/CoAP, sensitive UDP (SNMP/TFTP/SSDP/CoAP)
+               or exposed DB/management ports (Redis/MongoDB/Elasticsearch/WinRM)
     LOW      → has open ports but none of the above
     MINIMAL  → no open ports (closed host)
     UNKNOWN  → failed or inconclusive scan
 
-Both modules.sentinel.evaluate_risk (Rich-decorated) and
-core.database.save_scan / get_*_with_diffs build on top of
-classify_risk(); changes here propagate everywhere.
-
-It is also the single place that tells port lines from markers
-(is_port_line / is_scan_error), for every module that reads scan results.
+Composite risk (``elevate_risk``) promotes a host's stored risk when CVE
+Watcher or Hunter records confirmed CRITICAL/HIGH/KEV CVEs or public exploits.
 """
 
 import re
@@ -39,14 +38,40 @@ _MEDIUM: frozenset[str] = frozenset({
     "5683/tcp", # CoAP
 })
 
+# Additional sensitive UDP / database / remote-admin ports elevated to MEDIUM
+# (kept outside _MEDIUM so the canonical CLI port legend stays concise).
+_ELEVATED_MEDIUM_PORTS: frozenset[str] = frozenset({
+    "69/udp",     # TFTP
+    "161/udp",    # SNMP
+    "1900/udp",   # SSDP over UDP
+    "5683/udp",   # CoAP over UDP
+    "5985/tcp",   # WinRM HTTP
+    "5986/tcp",   # WinRM HTTPS
+    "6379/tcp",   # Redis
+    "9200/tcp",   # Elasticsearch
+    "27017/tcp",  # MongoDB
+})
+
 _CLOSED_MARKER = "Shield intact"
 
-# deep_scan writes either port lines ("80/tcp open http nginx 1.18.0") or a
-# marker in their place: _CLOSED_MARKER when nothing is exposed, "Error" or
-# "Error: <why>" when the host could not be assessed. A port line's banner is
-# free text and can itself contain those words ("Apache httpd (Error page)"),
-# so markers are told apart by their exact form, never by searching a word.
 _PORT_LINE = re.compile(r"\d+/(?:tcp|udp)\s+open\b")
+
+# Confirmed critical exposure cues inside open port lines / NSE summaries.
+_CRITICAL_EXPOSURE_RE = re.compile(
+    r"\bandroid debug bridge\b"
+    r"|\bopen\s+adb\b"
+    r"|\b2375/tcp\s+open\s+docker\b"
+    r"|\[nse:[^\]]*ftp-anon:\s*anonymous ftp login allowed"
+    r"|\[nse:[^\]]*mqtt-subscribe:\s*anonymous mqtt subscribe allowed",
+    re.IGNORECASE,
+)
+
+_RISK_ORDER = {
+    "MINIMAL":  0,
+    "LOW":      1,
+    "MEDIUM":   2,
+    "CRITICAL": 3,
+}
 
 
 def is_port_line(entry) -> bool:
@@ -61,11 +86,7 @@ def is_scan_error(entry) -> bool:
 
 def classify_risk(ports: list[str]) -> str:
     """
-    Plain-text risk label for a host based on its open ports.
-
-    *ports* is the list returned by sentinel.deep_scan: each entry is a
-    string like "80/tcp open http nginx 1.18.0". Only the first whitespace
-    token (the port id) is consulted.
+    Plain-text risk label for a host based on its open ports and NSE cues.
 
     Possible return values: MINIMAL / LOW / MEDIUM / CRITICAL / UNKNOWN.
     """
@@ -76,14 +97,37 @@ def classify_risk(ports: list[str]) -> str:
 
     level = "LOW"
     for entry in ports:
-        # Defensive: an empty string would IndexError on .split()[0].
         tokens = entry.split(None, 1)
         head = tokens[0] if tokens else ""
-        if head in _CRITICAL:
+        if head in _CRITICAL or _CRITICAL_EXPOSURE_RE.search(entry):
             return "CRITICAL"
-        if head in _MEDIUM:
+        if head in _MEDIUM or head in _ELEVATED_MEDIUM_PORTS:
             level = "MEDIUM"
     return level
 
 
-__all__ = ["classify_risk", "is_port_line", "is_scan_error"]
+def elevate_risk(
+    base_risk: str,
+    *,
+    worst_cve: str | None = None,
+    has_kev: bool = False,
+    exploit_count: int = 0,
+) -> str:
+    """Promote *base_risk* when confirmed CVEs, CISA KEV or public exploits exist.
+
+    Never lowers a host's existing risk tier.
+    """
+    target: str | None = None
+    if has_kev or worst_cve == "CRITICAL" or exploit_count > 0:
+        target = "CRITICAL"
+    elif worst_cve in ("HIGH", "MEDIUM"):
+        target = "MEDIUM"
+
+    if target is None:
+        return base_risk
+    if base_risk not in _RISK_ORDER:
+        return target
+    return target if _RISK_ORDER[target] > _RISK_ORDER[base_risk] else base_risk
+
+
+__all__ = ["classify_risk", "elevate_risk", "is_port_line", "is_scan_error"]

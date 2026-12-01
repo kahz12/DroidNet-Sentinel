@@ -1,6 +1,6 @@
 """Unit tests for droidnet.core.risk.classify_risk."""
 
-from droidnet.core.risk import classify_risk
+from droidnet.core.risk import classify_risk, elevate_risk
 
 
 def test_empty_ports_is_minimal():
@@ -52,3 +52,27 @@ def test_unknown_low_port_is_low():
 def test_empty_string_entry_does_not_raise():
     # Defensive: empty string should not throw.
     assert classify_risk([""]) == "LOW"
+
+
+def test_nse_and_banner_critical_exposures():
+    assert classify_risk(["5555/tcp open adb Android Debug Bridge"]) == "CRITICAL"
+    assert classify_risk(["2375/tcp open docker Docker 24.0"]) == "CRITICAL"
+    assert classify_risk(["2121/tcp open ftp [nse: ftp-anon: Anonymous FTP login allowed]"]) == "CRITICAL"
+    assert classify_risk(["1883/tcp open mqtt [nse: mqtt-subscribe: Anonymous MQTT subscribe allowed]"]) == "CRITICAL"
+
+
+def test_elevated_udp_and_database_ports_are_medium():
+    assert classify_risk(["161/udp open snmp"]) == "MEDIUM"
+    assert classify_risk(["6379/tcp open redis"]) == "MEDIUM"
+    assert classify_risk(["27017/tcp open mongodb"]) == "MEDIUM"
+
+
+def test_elevate_risk_promotes_and_never_demotes():
+    assert elevate_risk("MEDIUM", worst_cve="CRITICAL") == "CRITICAL"
+    assert elevate_risk("LOW", has_kev=True) == "CRITICAL"
+    assert elevate_risk("MINIMAL", exploit_count=1) == "CRITICAL"
+    assert elevate_risk("LOW", worst_cve="HIGH") == "MEDIUM"
+    assert elevate_risk("CRITICAL", worst_cve="LOW") == "CRITICAL"
+    assert elevate_risk("MEDIUM", worst_cve="LOW") == "MEDIUM"
+    assert elevate_risk("UNKNOWN", worst_cve="CRITICAL") == "CRITICAL"
+    assert elevate_risk("UNKNOWN") == "UNKNOWN"

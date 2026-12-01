@@ -62,7 +62,9 @@ from droidnet.core.database import (
     init_db,
     list_cve_alert_networks,
     list_cve_alerts,
+    list_exploit_alerts,
     summarize_cve_alerts,
+    summarize_exploit_alerts,
 )
 from droidnet.core.devices import is_locally_administered
 from droidnet.core.logger import get_logger
@@ -420,6 +422,16 @@ def _prepare_scans(page: int = 1, per_page: int = _DEFAULT_PAGE_SIZE) -> list[di
 
 
 _CVE_ID = re.compile(r"CVE-\d{4}-\d{4,}")
+_EXPLOIT_URL_RE = re.compile(
+    r"^https://(?:www\.exploit-db\.com/exploits/\d+|vulners\.com/[A-Za-z0-9_:/.-]+)$"
+)
+
+
+def _exploit_for_display(item: dict) -> dict:
+    """Only turn trusted Exploit-DB / Vulners HTTPS URLs into clickable hrefs."""
+    path = item.get("path") or ""
+    item["href"] = path if _EXPLOIT_URL_RE.fullmatch(path) else None
+    return item
 
 
 def _alert_filters() -> dict:
@@ -547,6 +559,7 @@ def create_app() -> Flask:
         stats = _summarize(scans)
 
         alerts = summarize_cve_alerts()
+        exploits_summary = summarize_exploit_alerts()
         critical = alerts["by_severity"].get("CRITICAL", 0)
         high     = alerts["by_severity"].get("HIGH", 0)
         cve = {"total": alerts["total"], "critical": critical, "high": high,
@@ -564,6 +577,7 @@ def create_app() -> Flask:
             has_next       = page < total_pages,
             cve            = cve,
             cve_hosts      = alerts["by_host"],
+            exploit_hosts  = exploits_summary["by_host"],
             severity_class = _SEVERITY_CLASS,
         )
 
@@ -588,9 +602,14 @@ def create_app() -> Flask:
             if filtered
             else sorted({a["network"] for a in alerts})
         )
+        exploits = [
+            _exploit_for_display(e)
+            for e in list_exploit_alerts(network=filters["network"], ip=filters["ip"])
+        ]
         return render_template(
             "alerts.html",
             alerts         = alerts,
+            exploits       = exploits,
             counts         = counts,
             filters        = filters,
             filtered       = filtered,
@@ -625,6 +644,13 @@ def create_app() -> Flask:
         """CVE alerts as a JSON array, most urgent first; same filters as /alerts."""
         return jsonify([{k: v for k, v in a.items() if k != "notified_key"}
                         for a in list_cve_alerts(**_alert_filters())])
+
+    @app.route("/api/exploits")
+    @login_required
+    def api_exploits():
+        """Hunter public exploit hits as a JSON array, filterable by network and ip."""
+        filters = _alert_filters()
+        return jsonify(list_exploit_alerts(network=filters["network"], ip=filters["ip"]))
 
     @app.route("/api/guard-log")
     @login_required

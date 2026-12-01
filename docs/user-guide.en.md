@@ -307,10 +307,13 @@ python main.py [global options] <command> [command options]
 ### Commands
 
 ```bash
-python main.py scan [--auto-cut]
-python main.py daemon [--auto-cut]
+python main.py audit [--profile PROFILE] [--target TARGET] [--format FMT]
+python main.py wifi [--iface IFACE]
+python main.py scan [--auto-cut] [--profile PROFILE] [--target TARGET] [--allow-public]
+python main.py daemon [--auto-cut] [--profile PROFILE]
 python main.py hunt
 python main.py cve [--all-time]
+python main.py export [--format FMT] [--scan-id ID]
 python main.py dashboard [--expose]
 python main.py reports
 python main.py guard-log [--limit N]
@@ -321,10 +324,13 @@ python main.py db purge [--days N]
 
 | Command     | Description                                                          |
 |-------------|---------------------------------------------------------------------|
-| `scan`      | One full scan cycle, then exit.                                     |
-| `daemon`    | Continuous scanning until `Ctrl+C`.                                 |
-| `hunt`      | Exploit lookup against the latest scan.                            |
+| `audit`     | Full unified audit: Wi-Fi posture, network scan (`--profile`, default `standard`), CVE Watcher (all-time by default, `--recent-cve` for 120 days), Hunter and report export (`--format`, default `both`). |
+| `wifi`      | Passive 802.11 security posture audit (encryption, TKIP, PMF/802.11w, WPS and Evil Twin detection). |
+| `scan`      | One full scan cycle, then exit. Supports `--profile {quick,standard,deep}`, `--target` (IP, list or CIDR) and `--allow-public`. |
+| `daemon`    | Continuous scanning until `Ctrl+C`. Supports `--profile`.           |
+| `hunt`      | Exploit lookup against the latest scan, persisted to SQLite and shown in the dashboard. |
 | `cve`       | CVE Watcher. With `--all-time`, audit CVEs of any date; otherwise the last 120 days. Alias: `cve-watch`. |
+| `export`    | Export the latest (or `--scan-id`) audit as self-contained HTML, Markdown and/or JSON (`--format {both,html,md,json,all}`). |
 | `dashboard` | Start the web UI. With `--expose`, bind to all interfaces (LAN) instead of loopback. |
 | `reports`   | List the saved JSON reports.                                       |
 | `guard-log` | Show the auto-cut audit journal (cuts, restores and refusals), newest first. `--limit` sets how many events (default 50). See [Guardian mode](#107-guardian-mode-continuous-auto-cut). |

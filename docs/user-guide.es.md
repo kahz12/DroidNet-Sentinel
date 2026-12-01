@@ -321,10 +321,13 @@ python main.py [opciones globales] <comando> [opciones del comando]
 ### Comandos
 
 ```bash
-python main.py scan [--auto-cut]
-python main.py daemon [--auto-cut]
+python main.py audit [--profile PERFIL] [--target OBJETIVO] [--format FMT]
+python main.py wifi [--iface IFACE]
+python main.py scan [--auto-cut] [--profile PERFIL] [--target OBJETIVO] [--allow-public]
+python main.py daemon [--auto-cut] [--profile PERFIL]
 python main.py hunt
 python main.py cve [--all-time]
+python main.py export [--format FMT] [--scan-id ID]
 python main.py dashboard [--expose]
 python main.py reports
 python main.py guard-log [--limit N]
@@ -335,10 +338,13 @@ python main.py db purge [--days N]
 
 | Comando     | Descripción                                                          |
 |-------------|---------------------------------------------------------------------|
-| `scan`      | Un ciclo de escaneo completo y termina.                            |
-| `daemon`    | Escaneo continuo hasta `Ctrl+C`.                                    |
-| `hunt`      | Búsqueda de exploits sobre el último escaneo.                      |
+| `audit`     | Auditoría completa unificada: postura Wi-Fi 802.11, escaneo (`--profile`, por defecto `standard`), CVE Watcher (todo el historial por defecto, `--recent-cve` para 120 días), Hunter y exportación (`--format`, por defecto `both`). |
+| `wifi`      | Auditoría pasiva de postura Wi-Fi 802.11 (cifrado, TKIP, PMF/802.11w, WPS y detección de Evil Twin). |
+| `scan`      | Un ciclo de escaneo completo y termina. Admite `--profile {quick,standard,deep}`, `--target` (IP, lista o CIDR) y `--allow-public`. |
+| `daemon`    | Escaneo continuo hasta `Ctrl+C`. Admite `--profile`.                |
+| `hunt`      | Búsqueda de exploits sobre el último escaneo, persistida en SQLite y visible en el panel web. |
 | `cve`       | CVE Watcher. Con `--all-time`, audita CVEs de cualquier fecha; si no, los últimos 120 días. Alias: `cve-watch`. |
+| `export`    | Exporta la última auditoría (o `--scan-id`) en HTML autocontenido, Markdown y/o JSON (`--format {both,html,md,json,all}`). |
 | `dashboard` | Inicia el panel web. Con `--expose`, escucha en todas las interfaces (LAN) en lugar de solo en loopback. |
 | `reports`   | Lista los informes JSON guardados.                                 |
 | `guard-log` | Muestra el diario de auditoría del auto-cut (cortes, restauraciones y rechazos), del más reciente al más antiguo. `--limit` fija cuántos eventos (por defecto 50). Ver [Modo guardián](#107-modo-guardián-auto-cut-continuo). |

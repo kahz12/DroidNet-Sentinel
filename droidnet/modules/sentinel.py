@@ -9,6 +9,7 @@ Flow per cycle:
 A passive DHCP listener (core.dhcp) runs alongside for the whole session.
 """
 
+import functools
 import json
 import ipaddress
 import re
@@ -46,10 +47,12 @@ from droidnet.core.risk      import classify_risk, is_scan_error
 from droidnet.core.notifier  import send_alert, escape_html
 from droidnet.core.upnp      import cast_probe, ssdp_probe
 from droidnet.platform.utils import (
+    check_root,
     get_default_iface,
     get_default_gateway,
     get_local_subnet,
     get_wifi_info,
+    resolve_command,
     wake_lock,
 )
 
@@ -348,6 +351,234 @@ _VERSION_SCAN_TIMEOUT = 300
 # no service to this network.
 _UNEXPOSED_STATES = {"closed", "filtered"}
 
+SCAN_PROFILES = ("quick", "standard", "deep")
+
+# High-value IoT, router, database and pentest TCP ports that Nmap's -F
+# (top 100) — and several of which even top 1000 — omit.
+_CURATED_IOT_TCP_PORTS = (
+    554,    # RTSP cameras / media
+    1883,   # MQTT
+    2375,   # Docker API (unauthenticated)
+    5555,   # Android Debug Bridge (ADB over TCP)
+    5683,   # CoAP
+    5985,   # WinRM HTTP
+    5986,   # WinRM HTTPS
+    6379,   # Redis
+    8008,   # HTTP alt / Google Cast
+    8009,   # AJP / Castv2
+    8080,   # HTTP proxy / admin
+    8443,   # HTTPS alt
+    8883,   # MQTT over TLS
+    9100,   # Raw printer JetDirect
+    9200,   # Elasticsearch HTTP
+    27017,  # MongoDB
+)
+
+# High-value UDP services scanned in the "deep" profile when running as root.
+_CURATED_UDP_PORTS = (53, 69, 123, 161, 500, 1900, 5353, 5683)
+
+# Safe, non-brute-force NSE scripts run on open ports in "standard" and "deep".
+_SAFE_NSE_SCRIPTS = (
+    "http-title,ssl-cert,ftp-anon,smb2-security-mode,"
+    "smb-os-discovery,mqtt-subscribe,redis-info,snmp-info"
+)
+_SAFE_NSE_SCRIPT_SET = frozenset(_SAFE_NSE_SCRIPTS.split(","))
+
+# Minimum CIDR prefix accepted for explicit --target ranges (1,024 hosts max).
+_MIN_TARGET_PREFIX = 22
+
+
+def parse_targets(raw: str, *, allow_public: bool = False) -> tuple[list[str], list[str]]:
+    """Parse a comma-separated list of IPv4 addresses or CIDRs for --target.
+
+    Rejects public (non-RFC1918 / non-private) targets unless *allow_public* is
+    True, and rejects CIDRs wider than /22 so a typo cannot sweep tens of
+    thousands of addresses.
+
+    Returns ``(explicit_ips, cidr_subnets)`` with duplicates removed in order.
+    """
+    tokens = [part.strip() for part in (raw or "").split(",") if part.strip()]
+    if not tokens:
+        raise ValueError("Target list is empty.")
+
+    explicit_ips: list[str] = []
+    cidr_subnets: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        try:
+            net = ipaddress.IPv4Network(token, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv4 target '{token}': {exc}") from exc
+        if not allow_public and not net.is_private:
+            raise ValueError(
+                f"Target '{token}' is a public address; pass --allow-public to confirm."
+            )
+        if net.prefixlen == 32:
+            ip_str = str(net.network_address)
+            if ip_str not in seen:
+                seen.add(ip_str)
+                explicit_ips.append(ip_str)
+        else:
+            if net.prefixlen < _MIN_TARGET_PREFIX:
+                raise ValueError(
+                    f"Target CIDR '{net}' is wider than /{_MIN_TARGET_PREFIX} "
+                    f"(max {1 << (32 - _MIN_TARGET_PREFIX)} addresses)."
+                )
+            cidr_str = str(net)
+            if cidr_str not in seen:
+                seen.add(cidr_str)
+                cidr_subnets.append(cidr_str)
+    return explicit_ips, cidr_subnets
+
+
+def _discover_targets(
+    explicit_ips: list[str],
+    cidr_subnets: list[str],
+    excluded: list[str],
+) -> dict[str, dict] | None:
+    """Discover hosts across explicit --target IPs and/or CIDRs.
+
+    Explicit /32 targets are kept even if discovery probes fail to see them
+    (e.g. host firewall drops ICMP/ARP), so deep_scan still probes their ports.
+    """
+    discovered: dict[str, dict] = {}
+    any_ok = False
+    exclude_arg = ["--exclude", ",".join(excluded)] if excluded else []
+
+    for cidr in cidr_subnets:
+        found = ping_sweep(cidr.split("/", 1)[0], excluded, subnet=cidr)
+        if found is not None:
+            any_ok = True
+            discovered.update(found)
+
+    if explicit_ips:
+        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *explicit_ips] + exclude_arg)
+        if rc == 0:
+            try:
+                discovered.update(_parse_nmap_sn(out))
+                any_ok = True
+            except (ET.ParseError, ValueError, TypeError):
+                pass
+        for ip in explicit_ips:
+            if ip not in discovered:
+                discovered[ip] = {"hostname": None, "mac": None, "vendor": None}
+        any_ok = True
+
+    return discovered if any_ok else None
+
+
+def _compress_ports(ports) -> str:
+    """Turn sorted integer ports into compact nmap -p notation (e.g. '21-23,53,80')."""
+    ordered = sorted({int(p) for p in ports if 1 <= int(p) <= 65535})
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for p in ordered[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = p
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+@functools.cache
+def _nmap_top_tcp_ports(count: int) -> tuple[int, ...]:
+    """Return Nmap's *count* most frequent TCP ports from nmap-services.
+
+    Falls back to a deterministic well-known range (1-1024) when nmap-services
+    is not readable on disk.
+    """
+    candidates = [Path("/usr/share/nmap/nmap-services")]
+    nmap_bin = resolve_command("nmap")
+    if nmap_bin:
+        candidates.insert(0, Path(nmap_bin).resolve().parent.parent / "share" / "nmap" / "nmap-services")
+
+    freqs: list[tuple[float, int]] = []
+    for path in candidates:
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[1].endswith("/tcp"):
+                        try:
+                            port_num = int(parts[1].split("/", 1)[0])
+                            freq = float(parts[2])
+                        except ValueError:
+                            continue
+                        freqs.append((freq, port_num))
+            if freqs:
+                break
+        except OSError:
+            continue
+
+    if not freqs:
+        return tuple(range(1, min(count, 1024) + 1))
+
+    freqs.sort(key=lambda item: (-item[0], item[1]))
+    return tuple(port for _, port in freqs[:count])
+
+
+def _port_scan_args(profile: str | None, is_root: bool) -> list[str]:
+    """Build pass-1 nmap arguments for *profile* (None keeps legacy '-F -T4')."""
+    if profile is None:
+        return ["-F", "-T4"]
+    if profile == "quick":
+        ports = _compress_ports((*_nmap_top_tcp_ports(100), *_CURATED_IOT_TCP_PORTS))
+        return ["-T4", "-p", ports]
+    if profile == "standard":
+        ports = _compress_ports((*_nmap_top_tcp_ports(1000), *_CURATED_IOT_TCP_PORTS))
+        return ["-T4", "-p", ports]
+    if profile == "deep":
+        tcp_spec = _compress_ports((*range(1, 1025), *_nmap_top_tcp_ports(1000), *_CURATED_IOT_TCP_PORTS))
+        if is_root:
+            udp_spec = _compress_ports(_CURATED_UDP_PORTS)
+            return ["-sS", "-sU", "-T4", "-p", f"T:{tcp_spec},U:{udp_spec}"]
+        return ["-T4", "-p", tcp_spec]
+    raise ValueError(f"Unknown scan profile: {profile!r}")
+
+
+def _summarize_nse_script(script_id: str, output: str) -> str | None:
+    """Distil an NSE <script> output into a short single-line summary, or None."""
+    if not script_id or not output or script_id not in _SAFE_NSE_SCRIPT_SET:
+        return None
+    lines = [" ".join(ln.split()) for ln in output.splitlines() if ln.strip()]
+    if not lines:
+        return None
+
+    text = " ".join(lines)
+    if script_id == "http-title":
+        low = text.lower()
+        if "site doesn't have a title" in low or low.startswith("did not follow redirect"):
+            return None
+        summary = lines[0]
+    elif script_id == "ssl-cert":
+        match = re.search(r"commonName=([^\s/,]+)", text)
+        summary = f"CN={match.group(1)}" if match else lines[0]
+    elif script_id == "ftp-anon":
+        if "anonymous ftp login allowed" not in text.lower():
+            return None
+        summary = "Anonymous FTP login allowed"
+    elif script_id == "smb2-security-mode":
+        if "not required" in text.lower():
+            summary = "signing not required"
+        else:
+            summary = lines[-1]
+    elif script_id == "mqtt-subscribe":
+        if "error" in text.lower() and "topic" not in text.lower():
+            return None
+        summary = "Anonymous MQTT subscribe allowed"
+    else:
+        summary = lines[0]
+
+    # Replace brackets so "[nse: ...]" stays unambiguous and safe.
+    summary = summary.replace("[", "(").replace("]", ")")[:60].strip()
+    return f"{script_id}: {summary}" if summary else None
+
 
 def _nmap_host(ip: str, nmap_args: list[str], timeout: int):
     """Run nmap against *ip* with XML output.
@@ -377,8 +608,9 @@ def _nmap_host(ip: str, nmap_args: list[str], timeout: int):
 def _parse_ports(host) -> tuple[dict[str, str], list[str | None]]:
     """Open ports as {"80/tcp": "80/tcp open http nginx 1.18.0"} plus every state seen.
 
-    The port id is parsed as an int so only digits ever reach a later
-    ``nmap -p`` argument.
+    Any curated NSE <script> outputs attached to an open port are appended as
+    ``[nse: id: summary; ...]`` so they survive persistence and display without
+    breaking CVE/Hunter banner parsing.
     """
     open_ports: dict[str, str] = {}
     states = [extra.get("state") for extra in host.findall("ports/extraports")]
@@ -394,21 +626,44 @@ def _parse_ports(host) -> tuple[dict[str, str], list[str | None]]:
         banner = " ".join(attrs.get(k, "") for k in ("product", "version")).strip()
         if attrs.get("extrainfo"):
             banner += f" ({attrs['extrainfo']})"
-        open_ports[key] = f"{key} open {attrs.get('name', 'unknown')} {banner}".strip()
+        nse_notes = []
+        for script in port.findall("script"):
+            note = _summarize_nse_script(script.get("id", ""), script.get("output", ""))
+            if note:
+                nse_notes.append(note)
+        entry = f"{key} open {attrs.get('name', 'unknown')} {banner}".strip()
+        if nse_notes:
+            entry = f"{entry} [nse: {'; '.join(nse_notes)}]"
+        open_ports[key] = entry
     return open_ports, states
 
 
-def _with_versions(ip: str, open_ports: dict[str, str]) -> list[str]:
-    """Add product/version strings to *open_ports* with ``nmap -sV`` on just those ports.
+def _with_versions(
+    ip: str,
+    open_ports: dict[str, str],
+    *,
+    use_nse: bool = False,
+    no_ping: bool = False,
+) -> list[str]:
+    """Add product/version strings (and optional safe NSE summaries) to *open_ports*."""
+    tcp_ports = [key.split("/")[0] for key in open_ports if key.endswith("/tcp")]
+    udp_ports = [key.split("/")[0] for key in open_ports if key.endswith("/udp")]
 
-    The open ports alone already decide the host's risk, so any failure here
-    (timeout, nmap error, bad XML) keeps the first-pass lines and only loses
-    the version strings. A port that stopped answering between the two passes
-    also keeps its first-pass line.
-    """
-    port_list = ",".join(key.split("/")[0] for key in open_ports)
+    if udp_ports and tcp_ports:
+        nmap_args = ["-sS", "-sU", "-sV", "-T4", "-p",
+                     f"T:{','.join(tcp_ports)},U:{','.join(udp_ports)}"]
+    elif udp_ports:
+        nmap_args = ["-sU", "-sV", "-T4", "-p", ",".join(udp_ports)]
+    else:
+        nmap_args = ["-sV", "-T4", "-p", ",".join(tcp_ports)]
+
+    if use_nse:
+        nmap_args.append(f"--script={_SAFE_NSE_SCRIPTS}")
+    if no_ping:
+        nmap_args.append("-Pn")
+
     try:
-        host = _nmap_host(ip, ["-sV", "-T4", "-p", port_list], _VERSION_SCAN_TIMEOUT)
+        host = _nmap_host(ip, nmap_args, _VERSION_SCAN_TIMEOUT)
         if isinstance(host, str):
             raise RuntimeError(host)
         versioned, _ = _parse_ports(host)
@@ -419,23 +674,30 @@ def _with_versions(ip: str, open_ports: dict[str, str]) -> list[str]:
     return [versioned.get(key, line) for key, line in open_ports.items()]
 
 
-def _scan_one(ip: str) -> tuple[str, list[str]]:
-    """Scan one host: ports first (-F -T4), then versions on the open ones (-sV).
+def _scan_one(
+    ip: str,
+    profile: str | None = None,
+    no_ping: bool = False,
+) -> tuple[str, list[str]]:
+    """Scan one host: ports first, then versions (and optional safe NSE) on open ports.
 
-    Returns (ip, lines) where lines are open-port lines, ["Shield intact"]
-    when nothing is exposed, or a single "Error: ..." marker when the port
-    scan itself could not tell.
+    *no_ping* adds ``-Pn``: skip nmap's host discovery for a host already known
+    to be alive. Power-saving IoT devices (smart speakers, TVs) often ignore
+    discovery probes and would otherwise be reported as unreachable.
     """
+    use_nse = profile in ("standard", "deep")
     try:
-        host = _nmap_host(ip, ["-F", "-T4"], _PORT_SCAN_TIMEOUT)
+        pass1_args = _port_scan_args(profile, check_root())
+        if no_ping:
+            pass1_args = [*pass1_args, "-Pn"]
+        host = _nmap_host(ip, pass1_args, _PORT_SCAN_TIMEOUT)
         if isinstance(host, str):
             return ip, [host]
         open_ports, states = _parse_ports(host)
         if open_ports:
-            return ip, _with_versions(ip, open_ports)
+            return ip, _with_versions(ip, open_ports, use_nse=use_nse, no_ping=no_ping)
         if states and all(state in _UNEXPOSED_STATES for state in states):
             return ip, ["Shield intact"]
-        # No port data at all, or states nmap could not settle (open|filtered).
         return ip, ["Error: inconclusive port states"]
     except subprocess.TimeoutExpired:
         return ip, ["Error: timeout"]
@@ -444,22 +706,36 @@ def _scan_one(ip: str) -> tuple[str, list[str]]:
         return ip, ["Error"]
 
 
-def _scan_into(pool: ThreadPoolExecutor, ips: list[str], results: dict) -> None:
+def _scan_into(
+    pool: ThreadPoolExecutor,
+    ips: list[str],
+    results: dict,
+    profile: str | None = None,
+    no_ping: frozenset[str] = frozenset(),
+) -> None:
     """Scan *ips* on *pool*, storing each host's lines in *results* as it finishes."""
-    for fut in as_completed([pool.submit(_scan_one, ip) for ip in ips]):
+    def submit(ip: str):
+        # Keep 1-arg _scan_one(ip) call when profile is None for legacy stubs/tests.
+        if profile is None:
+            return pool.submit(_scan_one, ip)
+        if ip in no_ping:
+            return pool.submit(_scan_one, ip, profile, True)
+        return pool.submit(_scan_one, ip, profile)
+
+    futures = [submit(ip) for ip in ips]
+    for fut in as_completed(futures):
         ip, lines = fut.result()
         results[ip] = lines
 
 
-def deep_scan(live_ips: list[str]) -> dict:
+def deep_scan(live_ips: list[str], profile: str | None = None) -> dict:
     """
     Port and version scan on each live IP, in parallel.
 
-    Per host (see _scan_one): -F -T4 over the top 100 TCP ports, then -sV
-    on the ports found open. Up to 16 hosts in parallel (I/O-bound: the GIL
-    is released while nmap runs). Hosts that come back with an error marker
-    ("Error" or "Error: ...") are scanned once more after all the others
-    have finished.
+    Args:
+        live_ips : Host IPv4 addresses to scan.
+        profile  : ``None`` (legacy ``-F -T4``), ``"quick"``, ``"standard"``
+                   or ``"deep"``.
 
     Returns:
         {ip: [open port lines]}, {ip: ["Shield intact"]} for closed hosts,
@@ -472,23 +748,19 @@ def deep_scan(live_ips: list[str]) -> dict:
     results: dict = {}
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        _scan_into(pool, live_ips, results)
+        _scan_into(pool, live_ips, results, profile=profile)
 
-        # Phones and tablets with Wi-Fi power saving can answer discovery and
-        # then doze off before their port scan, so nmap reports them down and
-        # they would stay UNKNOWN for the whole cycle. Every host left with an
-        # error marker (down, timeout, inconclusive states) gets one more scan
-        # once all first attempts are done; a second failure is kept as the
-        # result, so a host that is really gone costs one extra attempt only.
         retry = [ip for ip, lines in results.items() if lines and is_scan_error(lines[0])]
         if retry:
             log.info("rescanning hosts that could not be assessed: %s", ", ".join(retry))
             rprint(f"[dim][*] Rescanning {len(retry)} host(s) that could not be assessed...[/dim]")
-            _scan_into(pool, retry, results)
+            # Hosts reported unreachable were already seen alive by discovery
+            # (or named explicitly with --target): retry them without nmap's
+            # host-discovery step, which sleeping IoT devices often ignore.
+            unreachable = frozenset(ip for ip in retry
+                                    if results[ip][0] == "Error: host unreachable")
+            _scan_into(pool, retry, results, profile=profile, no_ping=unreachable)
     finally:
-        # On Ctrl+C do not start queued scans. Running nmap passes keep their
-        # own timeouts (_PORT_SCAN_TIMEOUT / _VERSION_SCAN_TIMEOUT); wait for
-        # them before reporting shutdown.
         pool.shutdown(wait=True, cancel_futures=True)
     return results
 
@@ -824,30 +1096,43 @@ def _should_alert_scan(interactive: bool, diff: dict | None) -> bool:
     return has_changes or has_critical
 
 
-def run_sentinel(interactive: bool = True, auto_cut: bool = False) -> None:
+def run_sentinel(
+    interactive: bool = True,
+    auto_cut: bool = False,
+    *,
+    profile: str = "quick",
+    target: str | None = None,
+    allow_public: bool = False,
+) -> None:
     """Run scans and ensure all automatic responses stop on exit.
 
-    The passive DHCP listener runs for the whole session: devices only show
-    up in it when they join or rejoin the network, so the hours of a daemon
-    session are what make it useful. It needs root and stays off otherwise.
-
-    Shutdown is handled for Ctrl+C and for SIGTERM/SIGHUP alike (see
-    core.guard), so a guardian stopped by `systemctl stop` or by closing its
-    terminal still restores every ARP table on the way out. A Termux wake
-    lock keeps a daemon from being frozen by Doze between scans.
+    Args:
+        interactive  : True for one-shot scan, False for daemon mode.
+        auto_cut     : Opt-in automatic ARP cutting on untrusted hosts.
+        profile      : Scan depth ("quick", "standard", or "deep").
+        target       : Optional explicit IP/list/CIDR to audit instead of the
+                       full local subnet.
+        allow_public : Allow non-RFC1918 addresses in *target*.
     """
+    if profile not in SCAN_PROFILES:
+        raise ValueError(f"Unknown scan profile '{profile}'. Expected one of: {', '.join(SCAN_PROFILES)}")
+    parsed_target = parse_targets(target, allow_public=allow_public) if target else None
+
     jobs = AutoCutSession()
     dhcp = DhcpListener()
     dhcp.start()
     if auto_cut:
-        # Create the schema before the first journal write: on a brand-new
-        # database the guard_events table must exist, or this guard_start row
-        # is silently dropped and the trail ends up with an orphan guard_stop.
         init_db()
         record_guard_event("guard_start", reason="interactive" if interactive else "daemon")
     try:
         with terminating_signals(), wake_lock():
-            _run_sentinel_loop(interactive, auto_cut, jobs, dhcp)
+            if profile == "quick" and target is None:
+                _run_sentinel_loop(interactive, auto_cut, jobs, dhcp)
+            else:
+                _run_sentinel_loop(
+                    interactive, auto_cut, jobs, dhcp,
+                    profile=profile, target=target, parsed_target=parsed_target,
+                )
     finally:
         dhcp.stop()
         jobs.close()
@@ -855,24 +1140,17 @@ def run_sentinel(interactive: bool = True, auto_cut: bool = False) -> None:
             record_guard_event("guard_stop")
 
 
-def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
-                       dhcp: DhcpListener | None = None) -> None:
-    """
-    Main Sentinel loop.
-
-    Modes:
-        interactive=True  → single scan cycle, then return.
-        interactive=False → daemon: loops every CHECK_INTERVAL seconds,
-                            re-scans when the SSID changes or RESCAN_HOURS pass.
-
-    Args:
-        interactive : True for one-shot scan, False for daemon mode.
-        auto_cut    : If True, executes cut_unknowns automatically on
-                      hosts not listed in trusted_ips. Default is False
-                      (opt-in) — ARP cutting is destructive.
-    """
-    # Ensure the schema exists before any scan writes (idempotent). Done here
-    # rather than at import so merely importing the module never touches the DB.
+def _run_sentinel_loop(
+    interactive: bool,
+    auto_cut: bool,
+    jobs: AutoCutSession,
+    dhcp: DhcpListener | None = None,
+    *,
+    profile: str = "quick",
+    target: str | None = None,
+    parsed_target: tuple[list[str], list[str]] | None = None,
+) -> None:
+    """Main Sentinel loop (one-shot when interactive=True, continuous daemon otherwise)."""
     init_db()
 
     last_ssid       = None
@@ -887,12 +1165,9 @@ def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
         if not info or info.get("ssid") != last_ssid or not info.get("ip"):
             jobs.update(set())
         elif jobs.jobs:
-            # Revoke jobs when trust settings change, even between scans.
             cut_unknowns([key[0] for key in jobs.jobs], info["ip"], config, jobs,
                          network=info.get("ssid"))
 
-        # ── Daily DB retention sweep ─────────────────────────────
-        # Opt-out by setting db_retention_days <= 0 in config.json.
         retention_days = int(config.get("db_retention_days", 90))
         now_for_purge  = datetime.now()
         if retention_days > 0 and (now_for_purge - last_purge_time) > timedelta(days=1):
@@ -917,17 +1192,28 @@ def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
             )
 
             if should_scan and my_ip and my_ip != "0.0.0.0":
-                rprint(f"\n[bold green][*][/bold green] Scanning network: [bold white]{esc(current_ssid)}[/bold white]")
-                log.info("scan started network=%s my_ip=%s auto_cut=%s",
-                         current_ssid, my_ip, auto_cut)
+                scan_network = f"{current_ssid} [target: {target}]" if target else current_ssid
+                rprint(
+                    f"\n[bold green][*][/bold green] Scanning network: "
+                    f"[bold white]{esc(scan_network)}[/bold white] "
+                    f"[dim](profile: {esc(profile)})[/dim]"
+                )
+                if profile == "deep" and not check_root():
+                    rprint("[dim][*] Deep profile without root: skipping UDP scan (TCP + NSE only).[/dim]")
+                log.info("scan started network=%s my_ip=%s auto_cut=%s profile=%s",
+                         scan_network, my_ip, auto_cut, profile)
 
                 excluded = list(config.get("excluded_ips", []))
                 if my_ip not in excluded:
                     excluded.append(my_ip)
 
-                metadata = ping_sweep(my_ip, excluded)
+                if parsed_target is not None:
+                    metadata = _discover_targets(parsed_target[0], parsed_target[1], excluded)
+                else:
+                    metadata = ping_sweep(my_ip, excluded)
+
                 if metadata is None:
-                    log.warning("discovery failed network=%s; retry next cycle", current_ssid)
+                    log.warning("discovery failed network=%s; retry next cycle", scan_network)
                     jobs.update(set())
                     if interactive:
                         break
@@ -935,30 +1221,28 @@ def _run_sentinel_loop(interactive: bool, auto_cut: bool, jobs: AutoCutSession,
                     continue
                 identify_devices(metadata, my_ip)
                 live_ips = list(metadata.keys())
-                results = deep_scan(live_ips)
-                # After the port scan, so requests heard while it ran count too.
+                results = deep_scan(live_ips, profile=profile)
                 add_dhcp_fingerprints(metadata, dhcp)
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_report(current_ssid, results, metadata)
-                scan_id = save_scan(current_ssid, ts, results, metadata)
-                display_results_table(current_ssid, results, metadata)
-                log.info("scan finished network=%s hosts=%d", current_ssid, len(live_ips))
+                save_report(scan_network, results, metadata)
+                scan_id = save_scan(scan_network, ts, results, metadata)
+                display_results_table(scan_network, results, metadata)
+                log.info("scan finished network=%s hosts=%d", scan_network, len(live_ips))
                 if auto_cut:
-                    cut_unknowns(live_ips, my_ip, config, jobs, network=current_ssid)
+                    cut_unknowns(live_ips, my_ip, config, jobs, network=scan_network)
                 if not live_ips:
                     rprint("[yellow][-] No hosts detected on the network.[/yellow]")
-                    log.warning("scan empty network=%s (no hosts detected)",
-                                current_ssid)
+                    log.warning("scan empty network=%s (no hosts detected)", scan_network)
 
                 diff = get_scan_diff(scan_id) if isinstance(scan_id, int) else {}
                 if _should_alert_scan(interactive, diff):
                     send_alert(
                         title       = "Sentinel Alert",
-                        local_msg   = _build_local_summary(current_ssid, len(live_ips), diff),
-                        telegram_msg= _build_sentinel_report(current_ssid, len(live_ips), diff),
+                        local_msg   = _build_local_summary(scan_network, len(live_ips), diff),
+                        telegram_msg= _build_sentinel_report(scan_network, len(live_ips), diff),
                     )
                 else:
-                    log.info("scan unchanged network=%s; skipping redundant alert", current_ssid)
+                    log.info("scan unchanged network=%s; skipping redundant alert", scan_network)
 
                 last_ssid, last_scan_time = current_ssid, now
 

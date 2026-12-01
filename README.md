@@ -29,14 +29,22 @@ a network you are not authorized to disrupt.
 
 ## Features
 
-- **Discovery and scanning.** Ping-sweep of the local `/24`, then a two-pass
-  per-host scan: top 100 TCP ports, then version detection on the open ones.
+- **Discovery, scan profiles & NSE.** Auto-detected subnet or explicit `--target`
+  (IP, list, CIDR) with three profiles (`quick`, `standard`, `deep`): curated IoT/LAN
+  TCP ports, safe NSE checks (`http-title`, `ssl-cert`, `ftp-anon`, `smb2-security-mode`,
+  `mqtt-subscribe`, `redis-info`, `snmp-info`) and curated UDP ports under root.
+- **802.11 Wi-Fi posture.** Passive audit (`wifi`) of encryption (OPEN/WEP/WPA/WPA2/WPA3),
+  TKIP hygiene, PMF (802.11w) deauth protection, WPS state and Evil Twin downgrades.
 - **Device identification.** Names and models from the router's DNS, mDNS,
   UPnP and Google Cast, without root; randomized (private) MACs are flagged
   as such. With root, passive DHCP fingerprints (options 12, 55 and 60) add
   the operating system, even behind a randomized MAC.
-- **Risk engine.** Per-host classification (CRITICAL / MEDIUM / LOW / MINIMAL
-  / UNKNOWN) from a single shared rule.
+- **Composite risk engine.** Per-host classification (CRITICAL / MEDIUM / LOW /
+  MINIMAL / UNKNOWN) combining open ports, NSE exposure cues, CVEs / CISA KEV
+  and persisted Hunter exploits.
+- **Unified audit & offline reports.** `audit` runs Wi-Fi recon, network scan,
+  CVE Watcher, Hunter and exports self-contained HTML, Markdown and JSON reports
+  (`export`).
 - **Diff history.** New hosts, disappeared hosts and port changes between
   consecutive scans.
 - **Exploit lookup.** Exploit-DB search via `searchsploit`, the Vulners API
@@ -117,16 +125,19 @@ Run `python main.py` with no arguments for the interactive menu, or use the
 non-interactive subcommands:
 
 ```bash
-python main.py scan [--auto-cut]           # one-shot scan
-python main.py daemon [--auto-cut]         # continuous scan
-python main.py hunt                        # exploit lookup
-python main.py cve [--all-time]            # CVE Watcher (120-day watch, or full audit)
-python main.py dashboard [--expose]        # web UI (loopback by default)
-python main.py reports                     # list saved reports
-python main.py guard-log [--limit N]       # ARP-cut audit journal, newest first
-python main.py spoof VICTIM GATEWAY        # ARP cut (root)
-python main.py deauth MAC BSSID --iface IF # 802.11 deauth (root)
-python main.py db purge [--days N]         # prune old scans
+python main.py audit [--profile PROFILE] [--target TARGET] [--format FMT] # full audit + export
+python main.py wifi [--iface IFACE]                  # 802.11 Wi-Fi security posture
+python main.py scan [--auto-cut] [--profile PROFILE] [--target TARGET] # one-shot scan
+python main.py daemon [--auto-cut] [--profile PROFILE] # continuous scan
+python main.py hunt                                  # exploit lookup (persisted to DB)
+python main.py cve [--all-time]                      # CVE Watcher (120-day watch, or full audit)
+python main.py export [--format FMT] [--scan-id ID]  # export HTML / Markdown / JSON report
+python main.py dashboard [--expose]                  # web UI (loopback by default)
+python main.py reports                               # list saved reports
+python main.py guard-log [--limit N]                 # ARP-cut audit journal, newest first
+python main.py spoof VICTIM GATEWAY                  # ARP cut (root)
+python main.py deauth MAC BSSID --iface IF           # 802.11 deauth (root)
+python main.py db purge [--days N]                   # prune old scans
 ```
 
 `-v` / `--verbose` and `-q` / `--quiet` go before the command

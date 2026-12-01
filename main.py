@@ -5,10 +5,13 @@ Usage (interactive menu):
     python main.py
 
 Usage (non-interactive / scripted):
-    python main.py scan [--auto-cut]
-    python main.py daemon [--auto-cut]
+    python main.py audit [--profile PROFILE] [--target TARGET] [--format FMT]
+    python main.py wifi [--iface IFACE]
+    python main.py scan [--auto-cut] [--profile PROFILE] [--target TARGET]
+    python main.py daemon [--auto-cut] [--profile PROFILE]
     python main.py hunt
     python main.py cve [--all-time]
+    python main.py export [--format FMT] [--scan-id ID]
     python main.py dashboard [--expose]
     python main.py reports
     python main.py guard-log

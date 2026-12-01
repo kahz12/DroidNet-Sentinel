@@ -15,6 +15,7 @@ Public API:
     get_scan_diff(scan_id)      → single scan + diff data
 """
 
+import json
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ from contextvars import ContextVar
 from droidnet.config import DB_PATH
 from droidnet.core.logger import get_logger
 # classify_risk labels every stored host; callers may also import it from here.
-from droidnet.core.risk import classify_risk, is_port_line, is_scan_error
+from droidnet.core.risk import classify_risk, elevate_risk, is_port_line, is_scan_error
 
 log = get_logger(__name__)
 
@@ -177,6 +178,39 @@ def init_db() -> None:
                 reason  TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS exploit_alerts (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                edb_id         TEXT    NOT NULL,
+                title          TEXT    NOT NULL,
+                path           TEXT    NOT NULL,
+                date_published TEXT,
+                service        TEXT    NOT NULL,
+                ip             TEXT    NOT NULL,
+                network        TEXT    NOT NULL,
+                source         TEXT    NOT NULL DEFAULT 'exploitdb',
+                scan_id        INTEGER REFERENCES scans(id) ON DELETE SET NULL,
+                created_at     TEXT    NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(edb_id, ip, service, network)
+            );
+
+            CREATE TABLE IF NOT EXISTS wifi_audits (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                audit_batch       TEXT    NOT NULL,
+                ssid              TEXT    NOT NULL,
+                bssid             TEXT    NOT NULL,
+                channel           INTEGER,
+                signal            REAL,
+                security          TEXT    NOT NULL,
+                ciphers           TEXT,
+                pmf               TEXT    NOT NULL,
+                wps               TEXT    NOT NULL,
+                associated        INTEGER NOT NULL DEFAULT 0,
+                deauth_vulnerable INTEGER NOT NULL DEFAULT 1,
+                risk              TEXT    NOT NULL DEFAULT 'LOW',
+                issues_json       TEXT    NOT NULL DEFAULT '[]',
+                created_at        TEXT    NOT NULL DEFAULT (datetime('now'))
+            );
+
             -- get_guard_events reads `ORDER BY id DESC LIMIT ?`, already served
             -- by the implicit rowid B-tree (id is an INTEGER PRIMARY KEY alias),
             -- so a dedicated index only added write cost. Drop any left over
@@ -192,6 +226,10 @@ def init_db() -> None:
                 ON ports(host_id);
             CREATE INDEX IF NOT EXISTS idx_cve_network_created
                 ON cve_alerts(network, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_exploit_network_ip
+                ON exploit_alerts(network, ip);
+            CREATE INDEX IF NOT EXISTS idx_wifi_batch_ssid
+                ON wifi_audits(audit_batch, ssid);
         """)
 
         # One-time data migration: rename legacy Spanish risk labels and the
@@ -774,3 +812,214 @@ def get_guard_events(limit: int = 50, action: str | None = None) -> list[dict]:
                 (bounded,),
             ).fetchall()
     return [dict(row) for row in rows]
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Exploit alerts (Hunter) & composite risk refresh
+# ══════════════════════════════════════════════════════════════════
+
+def save_exploit_alert(
+    edb_id: str,
+    title: str,
+    path: str,
+    date_published: str | None,
+    service: str,
+    ip: str,
+    network: str,
+    source: str = "exploitdb",
+    scan_id: int | None = None,
+) -> None:
+    """Insert or refresh one Hunter exploit hit keyed on (edb_id, ip, service, network)."""
+    with _shared_conn() as c:
+        c.execute(
+            """INSERT INTO exploit_alerts
+               (edb_id, title, path, date_published, service, ip, network, source, scan_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(edb_id, ip, service, network) DO UPDATE SET
+                   title          = excluded.title,
+                   path           = excluded.path,
+                   date_published = excluded.date_published,
+                   source         = excluded.source,
+                   scan_id        = excluded.scan_id""",
+            (edb_id, title, path, date_published, service, ip, network, source, scan_id),
+        )
+
+
+def list_exploit_alerts(
+    network: str | None = None,
+    ip: str | None = None,
+) -> list[dict]:
+    """Return stored Hunter exploit alerts, newest published first."""
+    clauses, params = [], []
+    for column, value in (("network", network), ("ip", ip)):
+        if value is not None:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _conn() as c:
+        rows = c.execute(
+            f"SELECT * FROM exploit_alerts {where} "
+            "ORDER BY date_published DESC, id DESC",
+            params,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def summarize_exploit_alerts() -> dict:
+    """Exploit alert counts for dashboard host badges and summary tiles."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT network, ip, COUNT(*) AS n FROM exploit_alerts GROUP BY network, ip"
+        ).fetchall()
+    by_host = {(row["network"], row["ip"]): int(row["n"]) for row in rows}
+    return {
+        "total":    sum(by_host.values()),
+        "by_host":  by_host,
+        "networks": sorted({network for network, _ in by_host}),
+    }
+
+
+def refresh_scan_host_risks(scan_id: int) -> None:
+    """Recompute stored ``hosts.risk`` for *scan_id* combining ports, CVEs and exploits.
+
+    Uses ``_shared_conn()`` so callers running inside ``batch_transaction()``
+    open no extra SQLite connections.
+    """
+    with _shared_conn() as c:
+        scan = c.execute("SELECT network FROM scans WHERE id = ?", (scan_id,)).fetchone()
+        if not scan:
+            return
+        network = scan["network"]
+        targets, stored_risks, _ = _hosts_data_for_scans(c, [scan_id])
+        scan_targets = targets.get(scan_id, {})
+        if not scan_targets:
+            return
+
+        cve_rows = c.execute(
+            "SELECT ip, severity, impact FROM cve_alerts WHERE network = ?",
+            (network,),
+        ).fetchall()
+        worst_cve_by_ip: dict[str, str] = {}
+        kev_ips: set[str] = set()
+        for row in cve_rows:
+            ip = row["ip"]
+            sev = row["severity"]
+            prev = worst_cve_by_ip.get(ip)
+            if prev is None or _severity_rank(sev) < _severity_rank(prev):
+                worst_cve_by_ip[ip] = sev
+            if "CISA KEV" in (row["impact"] or ""):
+                kev_ips.add(ip)
+
+        exp_rows = c.execute(
+            "SELECT ip, COUNT(*) AS n FROM exploit_alerts WHERE network = ? GROUP BY ip",
+            (network,),
+        ).fetchall()
+        exploits_by_ip = {row["ip"]: int(row["n"]) for row in exp_rows}
+
+        updates = []
+        for ip, ports in scan_targets.items():
+            base = classify_risk(ports)
+            effective = elevate_risk(
+                base,
+                worst_cve=worst_cve_by_ip.get(ip),
+                has_kev=ip in kev_ips,
+                exploit_count=exploits_by_ip.get(ip, 0),
+            )
+            if effective != stored_risks[scan_id].get(ip):
+                updates.append((effective, scan_id, ip))
+
+        if updates:
+            c.executemany(
+                "UPDATE hosts SET risk = ? WHERE scan_id = ? AND ip = ?",
+                updates,
+            )
+
+
+# ══════════════════════════════════════════════════════════════════
+#  Wi-Fi 802.11 audits
+# ══════════════════════════════════════════════════════════════════
+
+def save_wifi_audit(aps: list[dict], batch_id: str) -> None:
+    """Persist one 802.11 reconnaissance batch of APs."""
+    if not aps:
+        return
+    with _conn() as c:
+        c.executemany(
+            """INSERT INTO wifi_audits
+               (audit_batch, ssid, bssid, channel, signal, security, ciphers,
+                pmf, wps, associated, deauth_vulnerable, risk, issues_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    batch_id,
+                    ap.get("ssid") or "",
+                    ap.get("bssid") or "",
+                    ap.get("channel"),
+                    ap.get("signal"),
+                    ap.get("security") or "UNKNOWN",
+                    ", ".join(ap.get("ciphers") or []),
+                    ap.get("pmf") or "disabled",
+                    ap.get("wps") or "disabled",
+                    1 if ap.get("associated") else 0,
+                    1 if ap.get("deauth_vulnerable", True) else 0,
+                    ap.get("risk") or "LOW",
+                    json.dumps(ap.get("issues") or []),
+                )
+                for ap in aps
+            ],
+        )
+
+
+def get_latest_wifi_audit(ssid: str | None = None) -> list[dict]:
+    """Return APs from the most recent Wi-Fi audit batch (optionally filtered by SSID)."""
+    with _conn() as c:
+        if ssid:
+            row = c.execute(
+                "SELECT audit_batch FROM wifi_audits WHERE ssid = ? ORDER BY id DESC LIMIT 1",
+                (ssid,),
+            ).fetchone()
+        else:
+            row = c.execute(
+                "SELECT audit_batch FROM wifi_audits ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return []
+        if ssid:
+            rows = c.execute(
+                "SELECT * FROM wifi_audits WHERE audit_batch = ? AND ssid = ? "
+                "ORDER BY associated DESC, id ASC",
+                (row["audit_batch"], ssid),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM wifi_audits WHERE audit_batch = ? "
+                "ORDER BY associated DESC, id ASC",
+                (row["audit_batch"],),
+            ).fetchall()
+    return _wifi_rows_to_dicts(rows)
+
+
+def get_wifi_audit_batch(audit_batch: str) -> list[dict]:
+    """Return every AP recorded in one Wi-Fi audit batch, associated AP first."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM wifi_audits WHERE audit_batch = ? "
+            "ORDER BY associated DESC, id ASC",
+            (audit_batch,),
+        ).fetchall()
+    return _wifi_rows_to_dicts(rows)
+
+
+def _wifi_rows_to_dicts(rows) -> list[dict]:
+    """Decode wifi_audits rows: booleans and the JSON issues list."""
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["associated"] = bool(item["associated"])
+        item["deauth_vulnerable"] = bool(item["deauth_vulnerable"])
+        try:
+            item["issues"] = json.loads(item.pop("issues_json") or "[]")
+        except ValueError:
+            item["issues"] = []
+        out.append(item)
+    return out

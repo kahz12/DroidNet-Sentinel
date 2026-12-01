@@ -88,6 +88,10 @@ _RECON_ITEMS = [
         "Match the latest scan against Exploit-DB.",         "bold cyan"),
     ("4", "CVE Watcher",
         "Cross-check the network against recent CVEs.",      "bold cyan"),
+    ("10", "Wi-Fi Recon — 802.11",
+        "Audit encryption, PMF, WPS and Evil Twin APs.",     "bold cyan"),
+    ("11", "Full Audit — All-in-one",
+        "Wi-Fi + scan + CVE + Hunter + HTML/MD export.",     "bold green"),
 ]
 
 _OPS_ITEMS = [
@@ -102,6 +106,8 @@ _OPS_ITEMS = [
 _DATA_ITEMS = [
     ("8", "Saved reports",
         "Browse the reports written under reports/.",        "bold white"),
+    ("12", "Export audit report",
+        "Generate self-contained HTML / Markdown / JSON.",   "bold white"),
     ("9", "Help & user guide",
         "What every feature does and how to use it.",        "bold cyan"),
     ("0", "Exit",
@@ -204,6 +210,15 @@ def _help_features() -> Panel:
     table.add_row("CVE Watcher",
                   "Queries the NVD for CVEs that match found services.",
                   "Needs internet access.")
+    table.add_row("Wi-Fi Recon",
+                  "Audits 802.11 encryption, TKIP, PMF, WPS and Evil Twins.",
+                  "Uses iw, nmcli or Termux API.")
+    table.add_row("Full Audit",
+                  "Runs Wi-Fi recon, scan, CVE, Hunter and exports reports.",
+                  "One-shot unified audit.")
+    table.add_row("Export",
+                  "Writes self-contained HTML, Markdown or JSON reports.",
+                  "Saves under reports/.")
     table.add_row("Dashboard",
                   "Web UI showing scan history, diffs and risk levels.",
                   "Loopback by default.")
@@ -286,11 +301,14 @@ def _help_cli() -> Panel:
     body = Text.assemble(
         "Every menu option also has a non-interactive equivalent — useful "
         "for cron jobs and scripts:\n\n",
+        ("  python main.py audit           ",  "cyan"), "Full audit (Wi-Fi + scan + CVE + Hunter + export)\n",
+        ("  python main.py wifi            ",  "cyan"), "Audit 802.11 Wi-Fi security posture\n",
         ("  python main.py scan            ",  "cyan"), "Single scan\n",
         ("  python main.py daemon          ",  "cyan"), "Continuous scan\n",
         ("  python main.py hunt            ",  "cyan"), "Run Hunter\n",
         ("  python main.py cve             ",  "cyan"), "Run CVE Watcher (last 120 days)\n",
         ("  python main.py cve --all-time  ",  "cyan"), "Full CVE audit, any date\n",
+        ("  python main.py export          ",  "cyan"), "Export HTML / Markdown / JSON audit report\n",
         ("  python main.py dashboard       ",  "cyan"), "Start the web UI\n",
         ("  python main.py reports         ",  "cyan"), "List saved reports\n",
         ("  python main.py guard-log       ",  "cyan"), "Show the ARP-cut audit journal\n",
@@ -412,8 +430,36 @@ def _run_cve_watcher() -> None:
     run_cve_watcher(days_back=days_back, show_history=True)
 
 
+def _run_wifi_recon() -> None:
+    from droidnet.modules.wifi_recon import run_wifi_recon
+    run_wifi_recon()
+
+
+def _run_full_audit() -> None:
+    from droidnet.modules.auditor import run_full_audit
+    profile = Prompt.ask(
+        "[bold]Scan profile[/bold]",
+        choices=["quick", "standard", "deep"],
+        default="standard",
+        show_choices=True,
+    )
+    run_full_audit(profile=profile)
+
+
+def _run_export_report() -> None:
+    from droidnet.modules.exporter import export_audit_report
+    fmt = Prompt.ask(
+        "[bold]Export format[/bold]",
+        choices=["both", "html", "md", "json", "all"],
+        default="both",
+        show_choices=True,
+    )
+    export_audit_report(fmt=fmt)
+
+
 def _run_deauther_interactive() -> None:
     from droidnet.modules.deauther import deauth_target, BROADCAST
+    from droidnet.modules.wifi_recon import get_associated_ap_hint
 
     if not check_root():
         rprint("[red][✗] Root privileges required for the Deauther.[/red]")
@@ -422,8 +468,19 @@ def _run_deauther_interactive() -> None:
     console.print("\n[bold cyan]── 802.11 Deauther ──[/bold cyan]")
     rprint("[dim]Type 'broadcast' as MAC to kick every client off the AP.[/dim]")
 
+    hint = get_associated_ap_hint()
+    if hint:
+        ch = f"ch {hint['channel']}" if hint.get("channel") is not None else "ch ?"
+        rprint(
+            f"[dim]Associated AP: {esc(hint.get('ssid') or '<hidden>')} "
+            f"({esc(hint['bssid'])}, {ch}, PMF: {esc(hint.get('pmf', '?'))})[/dim]"
+        )
+        if not hint.get("deauth_vulnerable", True):
+            rprint("[yellow][!] Warning: this AP enforces PMF (802.11w) — deauth frames will likely be dropped.[/yellow]")
+
     raw_target = Prompt.ask("  Victim MAC (or 'broadcast')")
-    bssid      = Prompt.ask("  AP BSSID")
+    bssid_kwargs = {"default": hint["bssid"]} if hint and hint.get("bssid") else {}
+    bssid      = Prompt.ask("  AP BSSID", **bssid_kwargs)
     iface      = Prompt.ask("  Interface (monitor mode)", default="wlan0mon")
 
     target = BROADCAST if raw_target.lower() == "broadcast" else raw_target
@@ -515,15 +572,18 @@ def interactive_menu() -> None:
     Runs until the user chooses option 0 or presses Ctrl+C.
     """
     actions = {
-        "1": _run_sentinel_interactive,
-        "2": _run_sentinel_daemon,
-        "3": _run_hunter,
-        "4": _run_cve_watcher,
-        "5": _run_dashboard,
-        "6": _run_spoofer_interactive,
-        "7": _run_deauther_interactive,
-        "8": list_reports,
-        "9": _show_help,
+        "1":  _run_sentinel_interactive,
+        "2":  _run_sentinel_daemon,
+        "3":  _run_hunter,
+        "4":  _run_cve_watcher,
+        "5":  _run_dashboard,
+        "6":  _run_spoofer_interactive,
+        "7":  _run_deauther_interactive,
+        "8":  list_reports,
+        "9":  _show_help,
+        "10": _run_wifi_recon,
+        "11": _run_full_audit,
+        "12": _run_export_report,
     }
 
     while True:
