@@ -224,6 +224,10 @@
                 <li><code>GET /api/exploits</code> — public exploit hits
                     recorded by Hunter. Accepts <code>network</code> and
                     <code>ip</code> filters.</li>
+                <li><code>GET /api/wifi</code> — latest 802.11 Wi-Fi audit
+                    batch. Accepts an optional <code>ssid</code> filter.</li>
+                <li><code>GET /scan/&lt;id&gt;/export?format=html|md|json</code>
+                    — download an offline audit report for one scan.</li>
                 <li><code>GET /api/guard-log</code> — recent ARP-cut
                     guardian events. Accepts <code>action</code> and
                     <code>limit</code> filters.</li>

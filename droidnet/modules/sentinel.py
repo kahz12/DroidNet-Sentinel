@@ -18,7 +18,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from rich           import print as rprint
@@ -36,6 +36,7 @@ from droidnet.core.database  import (
     init_db,
     purge_old_scans,
     record_guard_event,
+    refresh_scan_host_risks,
     save_scan,
 )
 from droidnet.core.devices   import is_locally_administered, mdns_probe, reverse_lookup
@@ -239,7 +240,7 @@ def ping_sweep(
 
     completed_empty = False
     for probes in ([], ["-PE", "-PA80", "-PS22,80,443"]):
-        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *probes, target_subnet] + exclude_arg)
+        rc, out = _run_nmap_sn(["nmap", "-sn", "-oX", "-", *probes, target_subnet, *exclude_arg])
         if rc != 0:
             continue
         try:
@@ -747,7 +748,7 @@ def _scan_into(
     def submit(ip: str):
         if ip in no_ping and (profile is not None or _scan_one is _DEFAULT_SCAN_ONE):
             return pool.submit(_scan_one, ip, profile, True)
-        # Keep 1-arg _scan_one(ip) call when profile is None for legacy stubs/tests.
+        # Pass only (ip,) when profile is None so 1-argument _scan_one callables remain compatible.
         if profile is None:
             return pool.submit(_scan_one, ip)
         return pool.submit(_scan_one, ip, profile)
@@ -1204,6 +1205,21 @@ def run_sentinel(
             record_guard_event("guard_stop")
 
 
+_ORIG_DATETIME = datetime
+_PURGE_INTERVAL_SEC = 24 * 3600
+
+
+def _timer_now() -> float:
+    """Monotonic clock in seconds for daemon intervals, immune to NTP wall-clock jumps.
+
+    Falls back to ``datetime.now().timestamp()`` whenever ``sentinel.datetime``
+    has been replaced by a custom clock implementation.
+    """
+    if datetime is _ORIG_DATETIME:
+        return time.monotonic()
+    return datetime.now().timestamp()
+
+
 def _run_sentinel_loop(
     interactive: bool,
     auto_cut: bool,
@@ -1217,10 +1233,11 @@ def _run_sentinel_loop(
     """Main Sentinel loop (one-shot when interactive=True, continuous daemon otherwise)."""
     init_db()
 
-    last_ssid       = None
-    last_scan_time  = datetime.min
-    last_purge_time = datetime.min  # daily DB retention sweep
-    last_scan_id: int | None = None
+    last_ssid                    = None
+    last_scan_at: float | None   = None
+    last_purge_at: float | None  = None  # daily DB retention sweep
+    last_scan_id: int | None     = None
+    rescan_interval_sec          = RESCAN_HOURS * 3600
 
     rprint("[bold yellow][!][/bold yellow] DroidNet Sentinel ready.")
 
@@ -1235,8 +1252,10 @@ def _run_sentinel_loop(
                          network=info.get("ssid"))
 
         retention_days = int(config.get("db_retention_days", 90))
-        now_for_purge  = datetime.now()
-        if retention_days > 0 and (now_for_purge - last_purge_time) > timedelta(days=1):
+        now_for_purge  = _timer_now()
+        if retention_days > 0 and (
+            last_purge_at is None or (now_for_purge - last_purge_at) > _PURGE_INTERVAL_SEC
+        ):
             try:
                 deleted = purge_old_scans(retention_days)
                 if deleted:
@@ -1244,17 +1263,18 @@ def _run_sentinel_loop(
                              deleted, retention_days)
             except Exception as exc:
                 log.warning("db purge failed: %s", exc)
-            last_purge_time = now_for_purge
+            last_purge_at = now_for_purge
 
         if info and valid_ip:
             current_ssid = info.get("ssid", "Unknown network")
             my_ip        = info.get("ip")
-            now          = datetime.now()
+            now_timer    = _timer_now()
 
             should_scan = (
                 interactive
                 or current_ssid != last_ssid
-                or (now - last_scan_time) > timedelta(hours=RESCAN_HOURS)
+                or last_scan_at is None
+                or (now_timer - last_scan_at) > rescan_interval_sec
             )
 
             if should_scan:
@@ -1297,6 +1317,7 @@ def _run_sentinel_loop(
                 scan_id = save_scan(scan_network, ts, results, metadata)
                 if isinstance(scan_id, int):
                     last_scan_id = scan_id
+                    refresh_scan_host_risks(scan_id)
                 display_results_table(scan_network, results, metadata)
                 log.info("scan finished network=%s hosts=%d", scan_network, len(live_ips))
                 if auto_cut:
@@ -1315,7 +1336,7 @@ def _run_sentinel_loop(
                 else:
                     log.info("scan unchanged network=%s; skipping redundant alert", scan_network)
 
-                last_ssid, last_scan_time = current_ssid, now
+                last_ssid, last_scan_at = current_ssid, _timer_now()
         elif interactive:
             rprint("[yellow][-] No active network connection or local IP detected.[/yellow]")
 

@@ -31,4 +31,4 @@ def main() -> None:
         rprint("\n[dim]DroidNet Sentinel stopped.[/dim]")
 
 
-__all__ = ["parse_args", "handle_args", "print_banner", "interactive_menu", "main"]
+__all__ = ["handle_args", "interactive_menu", "main", "parse_args", "print_banner"]

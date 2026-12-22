@@ -13,7 +13,7 @@ pytest.importorskip("flask")
 # fire on import.
 os.environ.setdefault("SENTINEL_PASS", "test-import-only")
 
-from droidnet.web import dashboard as dash  # noqa: E402
+from droidnet.web import dashboard as dash
 
 
 @pytest.fixture
@@ -158,3 +158,35 @@ def test_credentials_are_lazy_and_only_persisted_on_first_use(cred_paths, monkey
     assert cred_file.exists()
     assert cred_file.read_text() == pwd
     assert (cred_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_secret_key_persisted_with_0600_and_reused(tmp_path: Path, monkeypatch):
+    secret_file = tmp_path / ".sentinel" / "secret"
+    monkeypatch.setattr(dash, "_SECRET_FILE", secret_file)
+    monkeypatch.delenv("SENTINEL_SECRET", raising=False)
+
+    first = dash._ensure_secret_key()
+    assert len(first) == 64
+    assert secret_file.exists()
+    assert (secret_file.stat().st_mode & 0o777) == 0o600
+    assert dash._ensure_secret_key() == first
+
+    monkeypatch.setenv("SENTINEL_SECRET", "explicit-env-secret")
+    assert dash._ensure_secret_key() == "explicit-env-secret"
+
+
+def test_serve_dashboard_uses_waitress_when_available(tmp_path: Path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    served = []
+    fake_waitress = SimpleNamespace(serve=lambda app_obj, **kw: served.append((app_obj, kw)))
+    monkeypatch.setitem(sys.modules, "waitress", fake_waitress)
+    monkeypatch.setattr(dash, "_print_startup_banner", lambda **kw: None)
+    monkeypatch.setattr(dash, "_SECRET_FILE", tmp_path / ".sentinel" / "secret")
+    monkeypatch.delenv("SENTINEL_SECRET", raising=False)
+
+    dash.serve_dashboard(host="127.0.0.1", port=5050)
+    assert len(served) == 1
+    assert served[0][0] is dash.app
+    assert served[0][1] == {"host": "127.0.0.1", "port": 5050, "threads": 4}

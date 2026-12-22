@@ -32,7 +32,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from droidnet.config import NVD_CACHE_DIR
+from droidnet.config import NVD_CACHE_DIR, get_nvd_api_key
 from droidnet.core.database import (
     batch_transaction,
     get_cve_alerts,
@@ -61,7 +61,8 @@ log = get_logger(__name__)
 console = Console()
 
 NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
-NVD_API_KEY = os.environ.get("NVD_API_KEY", "")
+NVD_API_KEY = os.environ.get("NVD_API_KEY", "").strip()
+_INITIAL_NVD_API_KEY = NVD_API_KEY
 
 # Reuse a persistent HTTP session so paginated NVD lookups share the same TLS
 # connection. Falling back to requests.get when monkeypatched keeps offline
@@ -74,7 +75,20 @@ _SESSION = requests.Session()
 # _throttle(), right before each HTTP request, so results served from the
 # local cache never wait.
 _REQUEST_DELAY = 6.5 if not NVD_API_KEY else 1.0
+_INITIAL_REQUEST_DELAY = _REQUEST_DELAY
 _last_request_at: float | None = None   # time.monotonic() of the last real request
+
+
+def _nvd_api_key() -> str:
+    if NVD_API_KEY != _INITIAL_NVD_API_KEY:
+        return NVD_API_KEY.strip()
+    return get_nvd_api_key()
+
+
+def _request_delay() -> float:
+    if _REQUEST_DELAY != _INITIAL_REQUEST_DELAY:
+        return _REQUEST_DELAY
+    return 1.0 if _nvd_api_key() else 6.5
 
 # Attempts per request for transient failures, with exponential backoff from
 # 1 s capped at 30 s (or NVD's Retry-After).
@@ -160,10 +174,10 @@ def _cache_store(query_id: str, results: list[dict]) -> None:
 # ══════════════════════════════════════════════════════════════════
 
 def _throttle() -> None:
-    """Wait until _REQUEST_DELAY has passed since the previous real NVD request."""
+    """Wait until _request_delay() has passed since the previous real NVD request."""
     global _last_request_at
     if _last_request_at is not None:
-        remaining = _REQUEST_DELAY - (time.monotonic() - _last_request_at)
+        remaining = _request_delay() - (time.monotonic() - _last_request_at)
         if remaining > 0:
             time.sleep(remaining)
     _last_request_at = time.monotonic()
@@ -171,7 +185,8 @@ def _throttle() -> None:
 
 def _nvd_get(params: dict, query_label: str) -> dict | None:
     """GET one NVD page, retrying transient failures with exponential backoff."""
-    headers = {"apiKey": NVD_API_KEY} if NVD_API_KEY else {}
+    api_key = _nvd_api_key()
+    headers = {"apiKey": api_key} if api_key else {}
     reason = ""
 
     for attempt in range(1, _BACKOFF_MAX_RETRIES + 1):

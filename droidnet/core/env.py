@@ -90,7 +90,7 @@ def display_capabilities(env_state: dict) -> None:
     has_scapy    = bool(env_state.get("scapy_available", False))
 
     hunter = "ok" if has("searchsploit", False) else "degraded"
-    hunter_note = ("no searchsploit: Vulners API" if config.VULNERS_API_KEY else
+    hunter_note = ("no searchsploit: Vulners API" if config.get_vulners_api_key() else
                    "no searchsploit: Exploit-DB catalogue, downloaded on first use")
 
     def requires(*needs: tuple[str, bool]) -> str:

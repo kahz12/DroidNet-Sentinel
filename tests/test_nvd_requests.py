@@ -221,3 +221,21 @@ def test_prune_nvd_cache_removes_only_stale_cache_files(monkeypatch, tmp_path):
     assert keep_yesterday.exists()
     assert unrelated.exists()
 
+
+def test_nvd_api_key_is_read_lazily_from_env_and_lowers_delay(monkeypatch):
+    monkeypatch.setattr(cve, "NVD_API_KEY", cve._INITIAL_NVD_API_KEY)
+    monkeypatch.setattr(cve, "_REQUEST_DELAY", cve._INITIAL_REQUEST_DELAY)
+    monkeypatch.setenv("NVD_API_KEY", "dyn-nvd-key")
+    monkeypatch.setattr(cve, "_throttle", lambda: None)
+
+    seen_headers = []
+
+    def fake_get(url, params=None, headers=None, timeout=30):
+        seen_headers.append(headers)
+        return response(200)
+
+    monkeypatch.setattr(cve.requests, "get", fake_get)
+    assert cve._request_delay() == 1.0
+    assert cve._nvd_get({}, "nginx") == PAGE
+    assert seen_headers == [{"apiKey": "dyn-nvd-key"}]
+

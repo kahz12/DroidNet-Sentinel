@@ -85,3 +85,41 @@ def test_attack_vector_is_parsed_from_the_scoring_metric(metrics, vector):
     [parsed] = _parse_nvd_payload({"vulnerabilities": [
         {"cve": {"id": "CVE-2026-0001", "descriptions": [], "metrics": metrics}}]})
     assert parsed["attack_vector"] == vector
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("80/tcp open http Apache httpd 2.4.29 ((Ubuntu))", "Ubuntu"),
+    ("22/tcp open ssh OpenSSH 8.9p1 Ubuntu 3ubuntu0.10 (Ubuntu Linux; protocol 2.0)", "Ubuntu"),
+    ("22/tcp open ssh OpenSSH 9.2p1 Debian 2+deb12u2 (protocol 2.0)", "Debian"),
+    ("80/tcp open http Apache httpd 2.4.57 (Red Hat Enterprise Linux)", "RHEL"),
+    ("80/tcp open http nginx 1.24.0.el9", "RHEL"),
+    ("80/tcp open http nginx 1.18.0 [nse: http-title: Ubuntu News]", None),
+    ("53/tcp open domain dnsmasq 2.85", None),
+    ("Shield intact", None),
+])
+def test_detect_distro_backport(line, expected):
+    from droidnet.modules.cpe_catalog import detect_distro_backport
+    assert detect_distro_backport(line) == expected
+
+
+def test_distro_backport_advisory_in_impact_summary_and_mixed_hosts():
+    from droidnet.modules.cpe_catalog import build_search_keywords
+
+    # All hosts run Ubuntu package -> distro hint is attached and surfaced in impact.
+    kws = build_search_keywords({
+        "192.0.2.1": ["80/tcp open http Apache httpd 2.4.52 ((Ubuntu))"],
+    })
+    assert kws[0]["distro"] == "Ubuntu"
+    cve_item = {"description": "Remote crash.", "severity": "HIGH", "score": 7.5,
+                "cwes": [], "kev": False, "attack_vector": "NETWORK"}
+    impact = generate_impact_summary(cve_item, kws[0], kws[0]["ips"])
+    assert "Distro package (Ubuntu)" in impact
+    assert "backported" in impact
+
+    # Mixed Ubuntu + raw upstream hosts -> stay conservative (no reassuring distro note).
+    mixed = build_search_keywords({
+        "192.0.2.1": ["80/tcp open http Apache httpd 2.4.52 ((Ubuntu))"],
+        "192.0.2.2": ["80/tcp open http Apache httpd 2.4.52"],
+    })
+    assert mixed[0]["distro"] is None
+    assert "Distro package" not in generate_impact_summary(cve_item, mixed[0], mixed[0]["ips"])

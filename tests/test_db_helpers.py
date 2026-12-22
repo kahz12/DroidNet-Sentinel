@@ -454,6 +454,45 @@ def test_refresh_scan_host_risks_ignores_unconfirmed_candidate_cves(tmp_path: Pa
     assert dbmod.get_scan_diff(scan_id)["risks"]["10.0.0.5"] == "CRITICAL"
 
 
+def test_refresh_scan_host_risks_ignores_stale_alerts_after_patch_or_close(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "risk_stale.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
+    from droidnet.core import database as dbmod
+    dbmod.init_db()
+
+    # Day 1: vulnerable lighttpd 1.4.55 on .5 and OpenSSH 8.2 on .6
+    scan1 = dbmod.save_scan(
+        "lab", "20261130_100000",
+        {
+            "10.0.0.5": ["80/tcp open http lighttpd 1.4.55"],
+            "10.0.0.6": ["22/tcp open ssh OpenSSH 8.2p1"],
+        },
+    )
+    dbmod.save_cve_alert(
+        cve_id="CVE-2024-9999", severity="CRITICAL", score=9.8,
+        service="lighttpd 1.4.55", ip="10.0.0.5", summary="x",
+        impact="CISA KEV", network="lab", scan_id=scan1, match_type="cpe",
+    )
+    dbmod.save_exploit_alert(
+        edb_id="EDB-50000", title="OpenSSH 8.2p1 PoC", path="https://www.exploit-db.com/exploits/50000",
+        date_published="2024-01-01", service="OpenSSH 8.2p1", ip="10.0.0.6",
+        network="lab", scan_id=scan1,
+    )
+    dbmod.refresh_scan_host_risks(scan1)
+    assert dbmod.get_scan_diff(scan1)["risks"] == {"10.0.0.5": "CRITICAL", "10.0.0.6": "CRITICAL"}
+
+    # Day 2: .5 patched to 1.4.76; .6 closed / DHCP reassigned to phone ("Shield intact").
+    scan2 = dbmod.save_scan(
+        "lab", "20261201_100000",
+        {
+            "10.0.0.5": ["80/tcp open http lighttpd 1.4.76"],
+            "10.0.0.6": ["Shield intact"],
+        },
+    )
+    dbmod.refresh_scan_host_risks(scan2)
+    assert dbmod.get_scan_diff(scan2)["risks"] == {"10.0.0.5": "MEDIUM", "10.0.0.6": "MINIMAL"}
+
+
 def test_init_db_drops_duplicate_hosts_index_and_adds_wifi_ssid_index(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "idx.db"
     monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
@@ -465,3 +504,15 @@ def test_init_db_drops_duplicate_hosts_index_and_adds_wifi_ssid_index(tmp_path: 
     conn.close()
     assert "idx_hosts_scan_ip" not in names
     assert "idx_wifi_ssid_id" in names
+
+
+def test_conn_sets_busy_timeout_foreign_keys_and_normal_sync(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "pragmas.db"
+    monkeypatch.setattr("droidnet.core.database.DB_PATH", db_file)
+    from droidnet.core import database as dbmod
+
+    dbmod.init_db()
+    with dbmod._conn() as c:
+        assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert c.execute("PRAGMA busy_timeout").fetchone()[0] >= 15000
+        assert c.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL

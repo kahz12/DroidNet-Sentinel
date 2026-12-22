@@ -8,7 +8,7 @@ import pytest
 from droidnet.core import database as db
 
 os.environ.setdefault("SENTINEL_PASS", "test-import-only")
-from droidnet.web import dashboard as dash  # noqa: E402
+from droidnet.web import dashboard as dash
 
 
 @pytest.fixture

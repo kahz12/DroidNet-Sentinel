@@ -109,6 +109,36 @@ _MARIADB_COMPAT = re.compile(r"\b5\.5\.5-(\d+\.\d+[\w.]*)")
 # Curated NSE script summaries appended by sentinel._parse_ports.
 _NSE_SUFFIX = re.compile(r"\s*\[nse:.*\]\s*$")
 _INNER_PARENS = re.compile(r"\([^()]*\)")
+_SERVICE_VERSION_RE = re.compile(r"(?:\d+\.\d|\s\d)")
+
+# Linux distribution indicators in Nmap service banners (outside NSE output).
+# Distro-packaged services frequently backport security patches while keeping
+# the upstream version number, so CVE matches carry an explicit advisory note.
+_DISTRO_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("Ubuntu",      re.compile(r"\bubuntu\b|ubuntu\d+", re.IGNORECASE)),
+    ("Debian",      re.compile(r"\bdebian\b|\+deb\d+u\d+", re.IGNORECASE)),
+    ("RHEL",        re.compile(r"\b(?:red\s*hat|rhel)\b|\.el\d+", re.IGNORECASE)),
+    ("CentOS",      re.compile(r"\bcentos\b", re.IGNORECASE)),
+    ("Fedora",      re.compile(r"\bfedora\b|\.fc\d+", re.IGNORECASE)),
+    ("AlmaLinux",   re.compile(r"\balmalinux\b", re.IGNORECASE)),
+    ("Rocky Linux", re.compile(r"\brocky\s*linux\b", re.IGNORECASE)),
+    ("SUSE",        re.compile(r"\b(?:open)?suse\b", re.IGNORECASE)),
+    ("Alpine",      re.compile(r"\balpine\b", re.IGNORECASE)),
+)
+
+
+def detect_distro_backport(port_entry: str) -> str | None:
+    """Return the Linux distro name when *port_entry*'s banner shows a distro package."""
+    if not is_port_line(port_entry):
+        return None
+    parts = port_entry.split(None, 3)
+    if len(parts) < 4:
+        return None
+    banner = _NSE_SUFFIX.sub("", parts[3])
+    for distro, pattern in _DISTRO_PATTERNS:
+        if pattern.search(banner):
+            return distro
+    return None
 
 
 def _lookup_vendor_products(product: str) -> tuple[str, ...]:
@@ -228,9 +258,13 @@ def build_search_keywords(targets: dict) -> list[dict]:
     From scan targets, build a list of unique service queries.
 
     Returns list of dicts with keys: keyword (product and version as one
-    string), product, version ("" when unknown), port, ips (list).
+    string), product, version ("" when unknown), port, ips (list), and
+    distro (Linux distro name when every detected instance carries a
+    distro-package banner, else None).
     """
     seen: dict[str, dict] = {}
+    distros_by_key: dict[str, set[str]] = {}
+    has_upstream: set[str] = set()
 
     for ip, port_entries in targets.items():
         for entry in port_entries:
@@ -246,8 +280,63 @@ def build_search_keywords(targets: dict) -> list[dict]:
                     "version": info["version"],
                     "port": info["port"],
                     "ips": [],
+                    "distro": None,
                 }
+                distros_by_key[key] = set()
             if ip not in seen[key]["ips"]:
                 seen[key]["ips"].append(ip)
+            distro = detect_distro_backport(entry)
+            if distro:
+                distros_by_key[key].add(distro)
+            else:
+                has_upstream.add(key)
+
+    for key, item in seen.items():
+        if distros_by_key[key] and key not in has_upstream:
+            item["distro"] = "/".join(sorted(distros_by_key[key]))
 
     return list(seen.values())
+
+
+def _host_service_signatures(ports: list[str]) -> tuple[set[str], set[str]]:
+    """Return ``(exact_services, unversioned_names)`` exposed by open ports.
+
+    ``exact_services`` holds normalized product+version banners (e.g.
+    ``"lighttpd 1.4.55"``). ``unversioned_names`` holds bare product names and
+    Nmap service tokens (e.g. ``"lighttpd"``, ``"http"``) so alerts persisted
+    without a version number still match.
+    """
+    exact: set[str] = set()
+    unversioned: set[str] = set()
+    for entry in ports:
+        if not is_port_line(entry):
+            continue
+        parts = entry.split()
+        if len(parts) >= 3:
+            unversioned.add(parts[2].lower())
+        info = parse_service_info(entry)
+        if info:
+            exact.add(info["raw"].lower())
+            unversioned.add(info["product"].lower())
+    return exact, unversioned
+
+
+def service_matches_ports(service: str, ports: list[str]) -> bool:
+    """True when an alert's *service* is still exposed by *ports* in a scan.
+
+    Prevents patched services, closed ports or DHCP-reassigned IPs from
+    carrying stale CVE/exploit risk into newer scans and audit reports.
+    """
+    svc = " ".join((service or "").split()).lower()
+    if not svc or not ports:
+        return False
+    exact, unversioned = _host_service_signatures(ports)
+    if not exact and not unversioned:
+        return False
+    if svc in exact:
+        return True
+    # Only fall back to bare product/protocol when the alert has no version;
+    # a versioned alert like "lighttpd 1.4.55" must not match "lighttpd 1.4.76".
+    if not _SERVICE_VERSION_RE.search(svc):
+        return svc in unversioned
+    return False

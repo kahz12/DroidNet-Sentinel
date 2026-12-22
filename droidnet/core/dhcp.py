@@ -182,7 +182,7 @@ def os_hint(request: DhcpRequest) -> str | None:
         if lowered.startswith("udhcp"):
             return "Embedded Linux"
         return vendor                          # already cleaned; often names the maker
-    if _APPLE_OPTIONS <= set(request.parameter_list):
+    if set(request.parameter_list) >= _APPLE_OPTIONS:
         return "Apple (iOS/macOS)"
     return None
 
@@ -306,7 +306,7 @@ class DhcpListener:
         while not self._stop.is_set() and sock is not None:
             try:
                 packet, _ = sock.recvfrom(2048)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 if self._stop.is_set():

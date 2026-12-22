@@ -9,7 +9,15 @@ the detected version falls inside one of them.
 
 import re
 
-_V = r"(?:versions?\s+)?v?(\d+(?:\.\d+)*)[\w.+-]*"   # group 1: numeric part
+_V = (
+    r"(?:versions?\s+)?v?"
+    r"(\d+(?:\.\d+)*"
+    r"(?:(?:[.-]?(?:alpha|beta|pre|rc)\d*)"
+    r"|(?:[.-]m\d+)"
+    r"|(?:(?:pl|p)\d+)"
+    r"|(?:[a-z](?![a-z0-9])))?)"
+    r"(?:[\w+-]|(?:\.(?=\w)))*"
+)   # group 1: numeric part + optional pre/post-release patch suffix
 # (clause, has lower bound, upper bound inclusive)
 _RANGE_CLAUSES = (
     (re.compile(rf"from\s+{_V}\s+(?:before|until)\s+{_V}", re.I), True, False),
@@ -21,16 +29,74 @@ _RANGE_CLAUSES = (
 _RANGE_LEAD = re.compile(r"[\s:,]*")
 _RANGE_SEP  = re.compile(r"\s*(?:,|;|\band\b|\bor\b)?\s*", re.I)
 
+_VERSION_TOKEN = re.compile(
+    r"\s*v?(\d+(?:\.\d+)*)"
+    r"(?:(?:[.-]?(alpha|beta|pre|rc)|[.-](m))(\d*)"
+    r"|(pl|p)(\d+)"
+    r"|([a-z])(?![a-z0-9]))?",
+    re.IGNORECASE,
+)
+_PRE_RANK = {"m": 0, "alpha": 1, "beta": 2, "pre": 3, "rc": 4}
 
-def _version_key(version) -> tuple[int, ...] | None:
-    """Numeric part of a version for comparison: "9.6p1" → (9, 6), "2.4.0" → (2, 4)."""
-    m = re.match(r"\s*v?(\d+(?:\.\d+)*)", str(version or ""))
+VersionKey = tuple[tuple[int, ...], int, int | str, int]
+
+
+def _version_key(version) -> VersionKey | None:
+    """Comparable key preserving pre-release and post-release patch suffixes.
+
+    Returns ``(nums, stage, tag, num)`` where ``stage`` is:
+        -1 : pre-release (``-M1``, ``rc3``, ``alpha1``, ``beta2``, ``pre1``)
+         0 : bare release (``2.4``, ``9.3``, ``10.6``)
+        +1 : post-release patch (``9.3p1`` < ``9.3p2``, ``1.3.5a`` < ``1.3.5b``)
+
+    Trailing zero components are normalised so ``2.4.0 == 2.4``.
+    """
+    m = _VERSION_TOKEN.match(str(version or ""))
     if not m:
         return None
     parts = [int(p) for p in m.group(1).split(".")]
     while len(parts) > 1 and parts[-1] == 0:   # 2.4.0 == 2.4
         parts.pop()
-    return tuple(parts)
+    nums = tuple(parts)
+
+    pre_tag = m.group(2) or m.group(3)
+    if pre_tag:
+        pre_num = int(m.group(4)) if m.group(4) else 0
+        return (nums, -1, _PRE_RANK.get(pre_tag.lower(), 0), pre_num)
+    if m.group(5):
+        return (nums, 1, m.group(5).lower(), int(m.group(6)))
+    if m.group(7):
+        return (nums, 1, m.group(7).lower(), 0)
+    return (nums, 0, "", 0)
+
+
+def _version_covers_upper(key: VersionKey, high: VersionKey, inclusive: bool) -> bool:
+    """True when *key* falls below (or at, if *inclusive*) the upper bound *high*.
+
+    When *inclusive* is True and *high* is a bare release (no suffix, e.g.
+    ``"through 10.6"``), post-release patch variants of that exact release
+    (``"10.6p1"``) are covered too. An explicit suffix on *high* (``"through 9.3p1"``)
+    is enforced strictly so ``"9.3p2"`` is excluded.
+    """
+    if key < high:
+        return True
+    if not inclusive:
+        return False
+    if key == high:
+        return True
+    return high[1] == 0 and key[0] == high[0] and key[1] > 0
+
+
+def _version_matches_exact(detected: VersionKey, stated: VersionKey) -> bool:
+    """True when *detected* matches an exact stated version *stated*.
+
+    A bare stated version (``"OpenSSH 7.2"``) covers its portable/patch
+    variants (``"7.2p2"``), whereas an explicit suffix (``"7.2p1"``) only
+    matches that exact patch level.
+    """
+    if detected == stated:
+        return True
+    return stated[1] == 0 and detected[0] == stated[0] and detected[1] > 0
 
 
 def _match_range_clause(text: str, pos: int):
@@ -52,7 +118,8 @@ def _described_ranges(description: str, name_re: re.Pattern) -> list[tuple]:
             clause, has_lower, inclusive = found
             bounds = [_version_key(v) for v in clause.groups()]
             low, high = bounds if has_lower else (None, bounds[0])
-            ranges.append((low, high, inclusive))
+            if high is not None and (not has_lower or low is not None):
+                ranges.append((low, high, inclusive))
             pos = _RANGE_SEP.match(text, clause.end()).end()
     return ranges
 
@@ -61,8 +128,10 @@ def _version_in_ranges(version: str, ranges: list[tuple]) -> bool:
     key = _version_key(version)
     if key is None:
         return False
-    return any((low is None or key >= low) and (key < high or (inclusive and key == high))
-               for low, high, inclusive in ranges)
+    return any(
+        (low is None or key >= low) and _version_covers_upper(key, high, inclusive)
+        for low, high, inclusive in ranges
+    )
 
 
 def _keyword_candidates(cves: list[dict], name: str, version: str,
@@ -143,6 +212,12 @@ def generate_impact_summary(cve: dict, service_info: dict, affected_ips: list[st
 
     if cve.get("kev"):
         lines.append("CISA KEV: known exploited in the wild")
+
+    distro = service_info.get("distro")
+    if distro:
+        lines.append(
+            f"Distro package ({distro}): verify vendor advisory — patches may be backported"
+        )
 
     if attack_hints:
         lines.append(f"Attack vector: {', '.join(attack_hints)}")

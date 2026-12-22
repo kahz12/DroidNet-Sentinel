@@ -245,15 +245,18 @@ def _help_risk() -> Panel:
     table = Table(show_header=True, header_style="bold cyan",
                   box=None, padding=(0, 2), expand=True)
     table.add_column("Level",   width=12)
-    table.add_column("Trigger", width=36)
+    table.add_column("Trigger", width=40)
     table.add_column("Meaning")
 
     table.add_row("[bold red]CRITICAL[/bold red]",
-                  "FTP / Telnet / SMB / NetBIOS / RDP",
-                  "High-impact service that should not be exposed.")
+                  "FTP / Telnet / SMB / NetBIOS / RDP, open ADB/Docker, "
+                  "anon FTP/MQTT, CISA KEV, CRITICAL CVE or public exploit",
+                  "High-impact exposure that should not remain open.")
     table.add_row("[bold yellow]MEDIUM[/bold yellow]",
-                  "HTTP / HTTP-alt / DNS / SSDP / NFS / MQTT / CoAP",
-                  "LAN-exposed service. Worth a banner check.")
+                  "HTTP / HTTP-alt / DNS / SSDP / NFS / MQTT / CoAP, "
+                  "SNMP / TFTP, WinRM / Redis / MongoDB / Elasticsearch, "
+                  "or HIGH/MEDIUM CVE",
+                  "LAN-exposed service. Worth a banner and auth check.")
     table.add_row("[bold blue]LOW[/bold blue]",
                   "Other open ports",
                   "Open service outside the higher tiers.")
@@ -351,6 +354,16 @@ def _show_help() -> None:
 #  Action wrappers
 # ══════════════════════════════════════════════════════════════════
 
+def _ask_profile(default: str = "quick") -> str:
+    """Ask which scan depth profile to run."""
+    return Prompt.ask(
+        "[bold]Scan profile[/bold]",
+        choices=["quick", "standard", "deep"],
+        default=default,
+        show_choices=True,
+    )
+
+
 def _ask_auto_cut() -> bool:
     """Ask whether to enable automatic ARP cutting. Default is NO (destructive)."""
     answer = Prompt.ask(
@@ -364,19 +377,21 @@ def _ask_auto_cut() -> bool:
 
 def _run_sentinel_interactive() -> None:
     from droidnet.modules.sentinel import run_sentinel
+    profile  = _ask_profile(default="quick")
     auto_cut = _ask_auto_cut()
-    run_sentinel(interactive=True, auto_cut=auto_cut)
+    run_sentinel(interactive=True, auto_cut=auto_cut, profile=profile)
 
 
 def _run_sentinel_daemon() -> None:
     from droidnet.modules.sentinel import run_sentinel
+    profile  = _ask_profile(default="quick")
     auto_cut = _ask_auto_cut()
     rprint("[bold yellow][!][/bold yellow] Starting Sentinel in daemon mode...")
     rprint("[dim]Press Ctrl+C to stop.[/dim]\n")
     try:
         # Keep the loop on the main thread so Ctrl+C reaches the scanner
         # and runs its cleanup before returning to the menu.
-        run_sentinel(interactive=False, auto_cut=auto_cut)
+        run_sentinel(interactive=False, auto_cut=auto_cut, profile=profile)
     except KeyboardInterrupt:
         rprint("\n[bold yellow][!][/bold yellow] Daemon stopped.")
 
@@ -387,14 +402,13 @@ def _run_hunter() -> None:
 
 
 def _run_dashboard() -> None:
-    from droidnet.web.dashboard import app, _print_startup_banner
+    from droidnet.web.dashboard import serve_dashboard
     # From the interactive menu the dashboard always binds to loopback.
     # Exposing it on the LAN is a deliberate choice made on the command
     # line: `python main.py dashboard --expose`.
-    _print_startup_banner(host="127.0.0.1")
     rprint("[dim]Press Ctrl+C to stop.[/dim]\n")
     try:
-        app.run(host="127.0.0.1", port=5000, debug=False, use_reloader=False)
+        serve_dashboard(host="127.0.0.1", port=5000)
     except KeyboardInterrupt:
         rprint("\n[bold yellow][!][/bold yellow] Dashboard stopped.")
 
@@ -440,13 +454,7 @@ def _run_wifi_recon() -> None:
 
 def _run_full_audit() -> None:
     from droidnet.modules.auditor import run_full_audit
-    profile = Prompt.ask(
-        "[bold]Scan profile[/bold]",
-        choices=["quick", "standard", "deep"],
-        default="standard",
-        show_choices=True,
-    )
-    run_full_audit(profile=profile)
+    run_full_audit(profile=_ask_profile(default="standard"))
 
 
 def _run_export_report() -> None:

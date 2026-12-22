@@ -9,7 +9,7 @@ pytest.importorskip("flask")
 from droidnet.core import database as db
 
 os.environ.setdefault("SENTINEL_PASS", "test-import-only")
-from droidnet.web import dashboard as dash  # noqa: E402
+from droidnet.web import dashboard as dash
 
 UNKNOWN_IP = "192.0.2.10"
 MINIMAL_IP = "192.0.2.20"
@@ -92,7 +92,7 @@ def test_unknown_port_lines_render_as_block_lines(html):
     assert re.search(r"\.ports \.unknown-line\s*\{[^}]*display:\s*block", css)
 
 
-@pytest.mark.parametrize("path", ["/", "/help", "/alerts", "/guard-log"])
+@pytest.mark.parametrize("path", ["/", "/help", "/alerts", "/wifi", "/guard-log"])
 def test_every_risk_class_used_is_styled(path):
     # Every page links /static/style.css; every r-* class rendered in HTML
     # must have a colour rule defined in that stylesheet.
@@ -101,6 +101,12 @@ def test_every_risk_class_used_is_styled(path):
                           service="svc 1.0", ip=f"192.0.2.{i + 1}", summary="s",
                           impact=None, network="lab")
     db.save_scan("lab", "20261109_120000", {"192.0.2.1": ["80/tcp open http"]})
+    db.save_wifi_audit([{
+        "ssid": "lab", "bssid": "AA:BB:CC:DD:EE:FF", "channel": 6, "signal": -55.0,
+        "security": "WPA2", "ciphers": ["CCMP"], "pmf": "disabled", "wps": "enabled",
+        "associated": True, "deauth_vulnerable": True, "risk": "MEDIUM",
+        "issues": ["WPS enabled (unlocked)"],
+    }], "20261109_120000")
     db.record_guard_event("cut", ip="192.0.2.99", network="lab", reason="not in trusted_ips")
     client = dash.app.test_client()
     with client.session_transaction() as sess:

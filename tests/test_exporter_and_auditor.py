@@ -412,3 +412,39 @@ def test_run_full_audit_uses_returned_scan_id_even_if_another_scan_arrives(monke
 
     summary = auditor.run_full_audit(profile="quick", export_format="md")
     assert summary["network"] == "OwnNet"
+
+
+def test_collect_audit_bundle_excludes_stale_alerts_after_service_upgrade_or_close():
+    db.init_db()
+    scan1 = db.save_scan(
+        "HomeLab", "20261130_100000",
+        {
+            "192.168.1.1": ["80/tcp open http lighttpd 1.4.55"],
+            "192.168.1.2": ["22/tcp open ssh OpenSSH 8.2p1"],
+        },
+    )
+    db.save_cve_alert(
+        cve_id="CVE-2024-9999", severity="CRITICAL", score=9.8,
+        service="lighttpd 1.4.55", ip="192.168.1.1", summary="outdated lighttpd advisory",
+        impact="CISA KEV", network="HomeLab", scan_id=scan1, match_type="cpe",
+    )
+    db.save_exploit_alert(
+        edb_id="EDB-51234", title="old PoC", path="https://www.exploit-db.com/exploits/51234",
+        date_published="2024-06-01", service="OpenSSH 8.2p1", ip="192.168.1.2",
+        network="HomeLab", scan_id=scan1,
+    )
+
+    # Scan 2: .1 upgraded to 1.4.76 and .2 closed all ports.
+    scan2 = db.save_scan(
+        "HomeLab", "20261201_100000",
+        {
+            "192.168.1.1": ["80/tcp open http lighttpd 1.4.76"],
+            "192.168.1.2": ["Shield intact"],
+        },
+    )
+    db.refresh_scan_host_risks(scan2)
+    bundle = exporter.collect_audit_bundle(scan_id=scan2)
+    assert bundle is not None
+    assert bundle["cves"] == []
+    assert bundle["exploits"] == []
+    assert bundle["summary"]["risk_counts"]["CRITICAL"] == 0

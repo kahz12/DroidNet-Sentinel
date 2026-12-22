@@ -207,10 +207,9 @@ def _run_hunt() -> None:
 
 
 def _run_dashboard(expose: bool) -> None:
-    from droidnet.web.dashboard import app, _print_startup_banner
+    from droidnet.web.dashboard import serve_dashboard
     host = "0.0.0.0" if expose else "127.0.0.1"
-    _print_startup_banner(host=host)
-    app.run(host=host, port=5000, debug=False, use_reloader=False)
+    serve_dashboard(host=host, port=5000)
 
 
 def _run_reports() -> None:

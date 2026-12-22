@@ -29,6 +29,7 @@ from droidnet.core.database import (
 )
 from droidnet.core.markup import esc
 from droidnet.core.risk import is_port_line, is_scan_error
+from droidnet.modules.cpe_catalog import service_matches_ports
 from droidnet.modules.sentinel import _sanitize_ssid
 from droidnet.modules.wifi_recon import format_signal
 
@@ -324,9 +325,17 @@ def collect_audit_bundle(scan_id: int | None = None) -> dict | None:
         scan = scans[0]
 
     network = scan["network"]
-    target_ips = set(scan.get("targets") or {})
-    cves = [c for c in list_cve_alerts(network=network) if c.get("ip") in target_ips]
-    exploits = [e for e in list_exploit_alerts(network=network) if e.get("ip") in target_ips]
+    scan_targets = scan.get("targets") or {}
+    cves = [
+        c for c in list_cve_alerts(network=network)
+        if c.get("ip") in scan_targets
+        and service_matches_ports(c.get("service") or "", scan_targets[c["ip"]])
+    ]
+    exploits = [
+        e for e in list_exploit_alerts(network=network)
+        if e.get("ip") in scan_targets
+        and service_matches_ports(e.get("service") or "", scan_targets[e["ip"]])
+    ]
 
     wifi_ssid = network
     wifi = get_latest_wifi_audit(ssid=network)

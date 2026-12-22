@@ -193,8 +193,9 @@ def hunt_exploits(query: str) -> list[dict] | None:
     else:
         results = None
         source_used = "exploitdb"
-        if config.VULNERS_API_KEY:
-            results = _hunt_exploits_vulners(query, config.VULNERS_API_KEY)
+        vulners_key = config.get_vulners_api_key()
+        if vulners_key:
+            results = _hunt_exploits_vulners(query, vulners_key)
             if results is not None:
                 source_used = "vulners"
         if results is None:
@@ -230,7 +231,7 @@ def _extract_edb_id(exploit: dict) -> str:
 def _active_source_label() -> str:
     if _searchsploit_path():
         return "searchsploit"
-    if config.VULNERS_API_KEY:
+    if config.get_vulners_api_key():
         return "vulners"
     return "exploitdb"
 
@@ -248,7 +249,7 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
     rprint("[bold red][☠][/bold red] Starting DroidNet Hunter module...")
 
     if not _searchsploit_path():
-        source = ("the Vulners API (VULNERS_API_KEY)" if config.VULNERS_API_KEY else
+        source = ("the Vulners API (VULNERS_API_KEY)" if config.get_vulners_api_key() else
                   "the Exploit-DB catalogue (downloaded once, then searched offline)")
         rprint(f"[yellow][!] searchsploit not found in PATH; using {source}.[/yellow]")
 
@@ -266,39 +267,51 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
     rprint(f"[*] Analysing scan from [bold white]{esc(network)}[/bold white] "
            f"(ID: {scan_id}, {esc(scan.get('scan_time', ''))})")
 
-    persisted: list[dict] = []
-
+    # Group unique services with the list of IPs running each one, so identical
+    # banners across many hosts print one consolidated table while still
+    # persisting one exploit_alerts row per affected host.
+    by_query: dict[str, list[str]] = {}
     for ip, services in scan["targets"].items():
         queries = [q for q in dict.fromkeys(clean_service_name(raw) for raw in services)
                    if q and len(q) >= 4]
-        if not queries:
-            continue
-
-        rprint(f"\n[bold green][+][/bold green] Analysing: [bold cyan]{esc(ip)}[/bold cyan]")
-
         for query in queries:
-            rprint(f"  [*] Query: [yellow]{esc(query)}[/yellow]")
-            exploits = hunt_exploits(query)
+            ips = by_query.setdefault(query, [])
+            if ip not in ips:
+                ips.append(ip)
 
-            if exploits:
-                table = Table(show_header=True, header_style="bold red")
-                table.add_column("Date",          style="cyan",  width=12)
-                table.add_column("Exploit Title", style="white")
-                table.add_column("Path / EDB-ID", style="dim",   justify="right")
+    persisted: list[dict] = []
 
-                for ex in exploits[:5]:
-                    table.add_row(
-                        esc(ex.get("Date_Published") or "—"),
-                        esc(ex.get("Title") or "Unknown"),
-                        esc(ex.get("Path") or ""),
-                    )
+    for query, ips in by_query.items():
+        hosts_label = ", ".join(ips[:5])
+        if len(ips) > 5:
+            hosts_label += f" (+{len(ips) - 5} more)"
+        rprint(
+            f"\n[bold green][+][/bold green] Analysing: "
+            f"[bold cyan]{esc(hosts_label)}[/bold cyan] — "
+            f"[yellow]{esc(query)}[/yellow]"
+        )
+        exploits = hunt_exploits(query)
 
-                console.print(table)
+        if exploits:
+            table = Table(show_header=True, header_style="bold red")
+            table.add_column("Date",          style="cyan",  width=12)
+            table.add_column("Exploit Title", style="white")
+            table.add_column("Path / EDB-ID", style="dim",   justify="right")
 
-                if len(exploits) > 5:
-                    rprint(f"  [dim]... and {len(exploits) - 5} more exploits hidden.[/dim]")
+            for ex in exploits[:5]:
+                table.add_row(
+                    esc(ex.get("Date_Published") or "—"),
+                    esc(ex.get("Title") or "Unknown"),
+                    esc(ex.get("Path") or ""),
+                )
 
-                actual_source = _EXPLOIT_SOURCES.get(query, default_source)
+            console.print(table)
+
+            if len(exploits) > 5:
+                rprint(f"  [dim]... and {len(exploits) - 5} more exploits hidden.[/dim]")
+
+            actual_source = _EXPLOIT_SOURCES.get(query, default_source)
+            for ip in ips:
                 for ex in exploits:
                     persisted.append({
                         "edb_id":         _extract_edb_id(ex),
@@ -310,10 +323,10 @@ def run_hunter(scan: dict | None = None) -> list[dict]:
                         "network":        network,
                         "source":         actual_source,
                     })
-            elif exploits is None:
-                rprint("[yellow]Exploit lookup failed; result unknown.[/yellow]")
-            else:
-                rprint("  [dim][-] No verified public exploits.[/dim]")
+        elif exploits is None:
+            rprint("[yellow]Exploit lookup failed; result unknown.[/yellow]")
+        else:
+            rprint("  [dim][-] No verified public exploits.[/dim]")
 
     if persisted:
         with batch_transaction():

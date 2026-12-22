@@ -564,10 +564,9 @@ def test_wake_lock_unlocks_when_block_raises_and_propagates(monkeypatch):
     monkeypatch.setattr(utils, "has_command", lambda cmd: cmd == "termux-wake-lock")
     monkeypatch.setattr(utils.subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="scan failed"):
-        with utils.wake_lock() as held:
-            assert held is True
-            raise RuntimeError("scan failed")
+    with pytest.raises(RuntimeError, match="scan failed"), utils.wake_lock() as held:
+        assert held is True
+        raise RuntimeError("scan failed")
 
     assert calls == [["termux-wake-lock"], ["termux-wake-unlock"]]
 

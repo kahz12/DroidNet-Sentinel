@@ -11,7 +11,7 @@ pytest.importorskip("flask")
 # the credential auto-gen branch does not touch ~/.sentinel on import.
 os.environ.setdefault("SENTINEL_PASS", "test-import-only")
 
-from droidnet.web import dashboard as dash  # noqa: E402
+from droidnet.web import dashboard as dash
 
 
 # ── _safe_next rejects off-site redirect targets ────────────────────
@@ -174,3 +174,83 @@ def test_create_app_honours_secure_cookies_env(monkeypatch):
     monkeypatch.delenv("SENTINEL_SECURE_COOKIES", raising=False)
     app_default = dash.create_app()
     assert app_default.config["SESSION_COOKIE_SECURE"] is False
+
+
+def test_wifi_web_and_api_views(monkeypatch, tmp_path):
+    from droidnet.core import database as db
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "wifi.db")
+    db.init_db()
+    db.save_wifi_audit([
+        {
+            "ssid": "<script>evil</script>", "bssid": "11:22:33:44:55:66",
+            "channel": 6, "signal": -48.0, "security": "OPEN", "ciphers": [],
+            "pmf": "disabled", "wps": "enabled", "associated": True,
+            "deauth_vulnerable": True, "risk": "CRITICAL",
+            "issues": ["Weak/absent encryption (OPEN)"],
+        },
+        {
+            "ssid": "SafeNet", "bssid": "AA:BB:CC:DD:EE:FF",
+            "channel": 36, "signal": -60.0, "security": "WPA3", "ciphers": ["CCMP"],
+            "pmf": "required", "wps": "disabled", "associated": False,
+            "deauth_vulnerable": False, "risk": "MINIMAL", "issues": [],
+        },
+    ], "20261201_120000")
+
+    anon = dash.app.test_client()
+    assert anon.get("/wifi").status_code == 302
+    assert anon.get("/api/wifi").status_code == 302
+
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+
+    page = client.get("/wifi").get_data(as_text=True)
+    assert "<script>evil</script>" not in page
+    assert "&lt;script&gt;evil&lt;/script&gt;" in page
+    assert "SafeNet" in page
+    assert "-48 dBm" in page
+
+    filtered = client.get("/wifi?ssid=SafeNet").get_data(as_text=True)
+    assert "SafeNet" in filtered
+    assert "11:22:33:44:55:66" not in filtered
+
+    api_all = client.get("/api/wifi").get_json()
+    assert len(api_all) == 2
+    api_one = client.get("/api/wifi?ssid=SafeNet").get_json()
+    assert [a["ssid"] for a in api_one] == ["SafeNet"]
+
+
+def test_export_scan_download_formats_auth_and_safe_filename(monkeypatch, tmp_path):
+    from droidnet.core import database as db
+
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "export.db")
+    db.init_db()
+    scan_id = db.save_scan(
+        '../../Evil"\r\nNet',
+        "20261201_130000",
+        {"192.0.2.1": ["80/tcp open http nginx 1.18.0"]},
+    )
+
+    assert dash.app.test_client().get(f"/scan/{scan_id}/export").status_code == 302
+
+    client = dash.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+
+    for fmt, ctype, marker in (
+        ("html", "text/html", "<!DOCTYPE html>"),
+        ("md",   "text/markdown", "# DroidNet Sentinel"),
+        ("json", "application/json", '"total_hosts": 1'),
+    ):
+        resp = client.get(f"/scan/{scan_id}/export?format={fmt}")
+        assert resp.status_code == 200
+        assert ctype in resp.content_type
+        disp = resp.headers["Content-Disposition"]
+        assert "attachment;" in disp
+        assert ".." not in disp and "\r" not in disp and "\n" not in disp
+        assert disp.endswith(f'.{fmt}"')
+        assert marker in resp.get_data(as_text=True)
+
+    assert client.get(f"/scan/{scan_id}/export?format=pdf").status_code == 400
+    assert client.get("/scan/999999/export?format=html").status_code == 404

@@ -161,24 +161,27 @@ Optional `config.json` at the project root:
 ```
 
 Key environment variables: `SENTINEL_USER` / `SENTINEL_PASS` (dashboard
-login), `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` (alerts), `NVD_API_KEY` (higher
-CVE rate limit), `VULNERS_API_KEY` (Hunter source without `searchsploit`).
-They can also be kept in a `.env` file at the project root, one `NAME=value`
-per line; the file is ignored by git. Full configuration reference:
-[user guide](docs/user-guide.en.md#9-configuration).
+login), `SENTINEL_SECRET` (session signing key), `TELEGRAM_TOKEN` /
+`TELEGRAM_CHAT_ID` (alerts), `NVD_API_KEY` (higher CVE rate limit),
+`VULNERS_API_KEY` (Hunter source without `searchsploit`), and `DROIDNET_HOME`
+(custom data directory). See `.env.example` and `config.example.json` in the
+repository root; `.env` and `config.json` are ignored by git. Full configuration
+reference: [user guide](docs/user-guide.en.md#9-configuration).
 
 ---
 
 ## Risk levels
 
-| Level    | Triggered by                                                     |
-|----------|------------------------------------------------------------------|
-| CRITICAL | FTP (21), Telnet (23), NetBIOS (139), SMB (445), RDP (3389)      |
-| MEDIUM   | HTTP (80, 8080), DNS (53), SSDP (1900), NFS (2049),              |
-|          | MQTT (1883, 8883), CoAP (5683)                                   |
-| LOW      | Any other open port                                              |
-| MINIMAL  | No open ports (all closed or filtered)                           |
-| UNKNOWN  | Failed, unreachable or inconclusive scan                         |
+| Level    | Triggered by                                                                  |
+|----------|-------------------------------------------------------------------------------|
+| CRITICAL | FTP (21), Telnet (23), NetBIOS (139), SMB (445), RDP (3389), open ADB/Docker, |
+|          | anonymous FTP/MQTT, CISA KEV, confirmed CRITICAL CVE, or public exploit       |
+| MEDIUM   | HTTP (80, 8080), DNS (53), SSDP (1900), NFS (2049), MQTT (1883, 8883),        |
+|          | CoAP (5683), SNMP/TFTP (UDP), WinRM, Redis/MongoDB/Elasticsearch, or          |
+|          | confirmed HIGH/MEDIUM CVE                                                     |
+| LOW      | Any other open port                                                           |
+| MINIMAL  | No open ports (all closed or filtered)                                        |
+| UNKNOWN  | Failed, unreachable or inconclusive scan                                      |
 
 ---
 
@@ -227,7 +230,7 @@ cached in `nvd_cache/` and Hunter's Exploit-DB catalogue in
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest -q
-python -m ruff check droidnet main.py tests --select F,E9,B
+python -m ruff check droidnet main.py tests
 python -m vulture droidnet main.py --min-confidence 80
 ```
 

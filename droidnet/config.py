@@ -11,38 +11,137 @@ need to be hard-coded. Set them once in ~/.bashrc or ~/.zshrc:
     export TELEGRAM_CHAT_ID="..."
 """
 
-import os
-import json
+from collections.abc import Mapping
 import ipaddress
+import json
+import os
 from pathlib import Path
 
-# ── Project root ──────────────────────────────────────────────────
+# ── Project root & runtime data directories ───────────────────────
 # config.py lives at  <root>/droidnet/config.py
 # .parent       →     <root>/droidnet/
 # .parent.parent →    <root>/
-BASE_DIR      = Path(__file__).resolve().parent.parent
-REPORTS_DIR   = BASE_DIR / "reports"
-CONFIG_FILE   = BASE_DIR / "config.json"
-DB_PATH       = BASE_DIR / "sentinel.db"
-NVD_CACHE_DIR = BASE_DIR / "nvd_cache"
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _is_source_checkout(root: Path) -> bool:
+    """True when *root* looks like a local source checkout rather than site-packages."""
+    return (
+        (root / "pyproject.toml").is_file()
+        or (root / "main.py").is_file()
+        or (root / ".git").exists()
+    )
+
+
+def resolve_data_dirs(
+    base_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Path]:
+    """Resolve config, data, cache and log directories.
+
+    Resolution order:
+        1. ``DROIDNET_HOME`` environment variable (all dirs under that folder).
+        2. Local source checkout when *base_dir* is a writable repo working tree
+           (preserves the classic in-repo layout for ``python main.py``).
+        3. Standard XDG Base Directory paths (``~/.config/droidnet``,
+           ``~/.local/share/droidnet``, ``~/.cache/droidnet``,
+           ``~/.local/state/droidnet/logs``) for ``pip install .`` / ``pipx``
+           or read-only installations.
+    """
+    root = base_dir if base_dir is not None else BASE_DIR
+    environ = os.environ if env is None else env
+
+    home_override = (environ.get("DROIDNET_HOME") or "").strip()
+    if home_override:
+        home = Path(home_override).expanduser()
+        return {
+            "config_dir": home,
+            "data_dir":   home,
+            "cache_dir":  home,
+            "log_dir":    home / "logs",
+        }
+
+    if _is_source_checkout(root) and os.access(root, os.W_OK):
+        return {
+            "config_dir": root,
+            "data_dir":   root,
+            "cache_dir":  root,
+            "log_dir":    root / "logs",
+        }
+
+    def _xdg(var: str, fallback: Path) -> Path:
+        raw = (environ.get(var) or "").strip()
+        return Path(raw).expanduser() if raw else fallback
+
+    user_home = Path.home()
+    return {
+        "config_dir": _xdg("XDG_CONFIG_HOME", user_home / ".config") / "droidnet",
+        "data_dir":   _xdg("XDG_DATA_HOME",   user_home / ".local" / "share") / "droidnet",
+        "cache_dir":  _xdg("XDG_CACHE_HOME",  user_home / ".cache") / "droidnet",
+        "log_dir":    _xdg("XDG_STATE_HOME",  user_home / ".local" / "state") / "droidnet" / "logs",
+    }
+
+
+_DATA_DIRS    = resolve_data_dirs()
+CONFIG_DIR    = _DATA_DIRS["config_dir"]
+DATA_DIR      = _DATA_DIRS["data_dir"]
+CACHE_DIR     = _DATA_DIRS["cache_dir"]
+LOG_DIR       = _DATA_DIRS["log_dir"]
+
+REPORTS_DIR   = DATA_DIR / "reports"
+CONFIG_FILE   = CONFIG_DIR / "config.json"
+DB_PATH       = DATA_DIR / "sentinel.db"
+NVD_CACHE_DIR = CACHE_DIR / "nvd_cache"
 
 # ── Daemon tuning ─────────────────────────────────────────────────
 CHECK_INTERVAL = 300  # seconds between daemon scan cycles
 RESCAN_HOURS   = 6    # hours before re-scanning the same network
 
 # ── Telegram alerts ───────────────────────────────────────────────
-# Read from env vars. The placeholder defaults are what the notifier
-# checks for to mean "not configured": Telegram delivery is then skipped
-# and only local notifications fire.
-TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN",   "TOKEN_DE_BOTFATHER")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "ID_NUMERICO")
+# Resolved lazily from environment variables via get_telegram_token() and
+# get_telegram_chat_id(). Module-level constants remain exposed so callers
+# that bind or override them directly continue to work.
+_TELEGRAM_TOKEN_PLACEHOLDER   = "TOKEN_DE_BOTFATHER"
+_TELEGRAM_CHAT_ID_PLACEHOLDER = "ID_NUMERICO"
+
+TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN",   _TELEGRAM_TOKEN_PLACEHOLDER)
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", _TELEGRAM_CHAT_ID_PLACEHOLDER)
+_INITIAL_TELEGRAM_TOKEN   = TELEGRAM_TOKEN
+_INITIAL_TELEGRAM_CHAT_ID = TELEGRAM_CHAT_ID
 
 # ── Hunter sources when searchsploit is not installed ─────────────
 # With a Vulners API key Hunter queries Vulners (its API refuses keyless
 # clients). Without one it downloads the public Exploit-DB catalogue into
 # EXPLOITDB_DIR on first use and searches it offline.
 VULNERS_API_KEY = os.environ.get("VULNERS_API_KEY", "").strip()
-EXPLOITDB_DIR   = BASE_DIR / "exploitdb_cache"
+_INITIAL_VULNERS_API_KEY = VULNERS_API_KEY
+EXPLOITDB_DIR   = CACHE_DIR / "exploitdb_cache"
+
+
+def get_telegram_token() -> str:
+    """Resolve TELEGRAM_TOKEN lazily from the environment unless overridden on the module."""
+    if TELEGRAM_TOKEN != _INITIAL_TELEGRAM_TOKEN:
+        return TELEGRAM_TOKEN
+    return os.environ.get("TELEGRAM_TOKEN", _TELEGRAM_TOKEN_PLACEHOLDER)
+
+
+def get_telegram_chat_id() -> str:
+    """Resolve TELEGRAM_CHAT_ID lazily from the environment unless overridden on the module."""
+    if TELEGRAM_CHAT_ID != _INITIAL_TELEGRAM_CHAT_ID:
+        return TELEGRAM_CHAT_ID
+    return os.environ.get("TELEGRAM_CHAT_ID", _TELEGRAM_CHAT_ID_PLACEHOLDER)
+
+
+def get_vulners_api_key() -> str:
+    """Resolve VULNERS_API_KEY lazily from the environment unless overridden on the module."""
+    if VULNERS_API_KEY != _INITIAL_VULNERS_API_KEY:
+        return VULNERS_API_KEY.strip()
+    return os.environ.get("VULNERS_API_KEY", "").strip()
+
+
+def get_nvd_api_key() -> str:
+    """Resolve NVD_API_KEY lazily from the environment."""
+    return os.environ.get("NVD_API_KEY", "").strip()
 
 
 _CONFIG_SCHEMA: dict = {

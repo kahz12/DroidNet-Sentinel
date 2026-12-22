@@ -17,7 +17,7 @@ import platform
 import shutil
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from rich import print as rprint
@@ -488,11 +488,9 @@ def wake_lock():
         yield held
     finally:
         if held:
-            try:
+            with suppress(Exception):
                 subprocess.run(["termux-wake-unlock"], capture_output=True,
                                stdin=subprocess.DEVNULL, timeout=5)
-            except Exception:
-                pass
 
 
 # ══════════════════════════════════════════════════════════════════

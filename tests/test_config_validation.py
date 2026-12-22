@@ -119,3 +119,54 @@ def test_load_returns_independent_default_lists(tmp_path: Path, monkeypatch):
     b = cfg.load_user_config()
     a["trusted_ips"].append("10.0.0.1")
     assert b["trusted_ips"] == []
+
+
+# ── resolve_data_dirs (checkout vs DROIDNET_HOME vs XDG) ────────────
+
+def test_resolve_data_dirs_prefers_droidnet_home(tmp_path: Path):
+    home = tmp_path / "custom-home"
+    dirs = cfg.resolve_data_dirs(base_dir=tmp_path, env={"DROIDNET_HOME": str(home)})
+    assert dirs == {
+        "config_dir": home,
+        "data_dir":   home,
+        "cache_dir":  home,
+        "log_dir":    home / "logs",
+    }
+
+
+def test_resolve_data_dirs_uses_local_checkout_when_writable(tmp_path: Path):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    dirs = cfg.resolve_data_dirs(base_dir=tmp_path, env={})
+    assert dirs == {
+        "config_dir": tmp_path,
+        "data_dir":   tmp_path,
+        "cache_dir":  tmp_path,
+        "log_dir":    tmp_path / "logs",
+    }
+
+
+def test_resolve_data_dirs_uses_xdg_for_site_packages_install(tmp_path: Path):
+    site_pkgs = tmp_path / "site-packages"
+    site_pkgs.mkdir()
+    env = {
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg-cfg"),
+        "XDG_DATA_HOME":   str(tmp_path / "xdg-data"),
+        "XDG_CACHE_HOME":  str(tmp_path / "xdg-cache"),
+        "XDG_STATE_HOME":  str(tmp_path / "xdg-state"),
+    }
+    dirs = cfg.resolve_data_dirs(base_dir=site_pkgs, env=env)
+    assert dirs == {
+        "config_dir": tmp_path / "xdg-cfg" / "droidnet",
+        "data_dir":   tmp_path / "xdg-data" / "droidnet",
+        "cache_dir":  tmp_path / "xdg-cache" / "droidnet",
+        "log_dir":    tmp_path / "xdg-state" / "droidnet" / "logs",
+    }
+
+
+def test_init_db_creates_missing_parent_directories(tmp_path: Path, monkeypatch):
+    from droidnet.core import database as dbmod
+
+    nested = tmp_path / "deep" / "xdg" / "sentinel.db"
+    monkeypatch.setattr(dbmod, "DB_PATH", nested)
+    dbmod.init_db()
+    assert nested.exists()

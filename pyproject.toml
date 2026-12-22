@@ -21,6 +21,9 @@ dependencies = [
 active = [
     "scapy>=2.5,<3",
 ]
+server = [
+    "waitress>=3.0,<4",
+]
 dev = [
     "scapy>=2.5,<3",
     "pytest>=8,<10",
@@ -44,7 +47,8 @@ include = ["droidnet*"]
 testpaths = ["tests"]
 
 [tool.ruff.lint]
-select = ["F", "E9", "B"]
+select = ["F", "E9", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.vulture]
 paths = ["droidnet", "main.py"]

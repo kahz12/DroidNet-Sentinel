@@ -1,5 +1,6 @@
 """DroidNet Sentinel — Network Security Toolkit."""
 
+from collections.abc import Mapping
 import os
 import re
 from pathlib import Path
@@ -8,6 +9,27 @@ __version__ = "1.0.0"
 
 _DOTENV_LINE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*")
 _QUOTED_VALUE = re.compile(r'^([\'"])(.*)\1(?:\s+#.*)?$')
+
+
+def _default_dotenv_path(
+    package_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the default ``.env`` location for checkouts and installed packages."""
+    environ = os.environ if env is None else env
+    home_override = (environ.get("DROIDNET_HOME") or "").strip()
+    if home_override:
+        return Path(home_override).expanduser() / ".env"
+    root = package_root if package_root is not None else Path(__file__).resolve().parent.parent
+    if (
+        (root / "pyproject.toml").is_file()
+        or (root / "main.py").is_file()
+        or (root / ".git").exists()
+    ):
+        return root / ".env"
+    xdg_config = (environ.get("XDG_CONFIG_HOME") or "").strip()
+    config_base = Path(xdg_config).expanduser() if xdg_config else (Path.home() / ".config")
+    return config_base / "droidnet" / ".env"
 
 
 def load_dotenv(path: Path) -> list[str]:
@@ -32,11 +54,8 @@ def load_dotenv(path: Path) -> list[str]:
             continue
         name, value = match.groups()
         quoted = _QUOTED_VALUE.fullmatch(value)
-        if quoted:
-            value = quoted.group(2)
-        else:
-            # Unquoted values may carry a trailing comment: "abc  # note" → "abc".
-            value = re.sub(r"\s+#.*$", "", value)
+        # Unquoted values may carry a trailing comment: "abc  # note" → "abc".
+        value = quoted.group(2) if quoted else re.sub(r"\s+#.*$", "", value)
         if name not in os.environ:
             os.environ[name] = value
             loaded.append(name)
@@ -46,4 +65,4 @@ def load_dotenv(path: Path) -> list[str]:
 # DROIDNET_DOTENV=0 skips the file; the test suite sets it so a developer's
 # own .env never changes a test result.
 if os.environ.get("DROIDNET_DOTENV", "1") != "0":
-    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    load_dotenv(_default_dotenv_path())

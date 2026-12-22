@@ -22,4 +22,4 @@ def test_log_file_lives_outside_the_project():
 
 
 def test_log_dir_follows_the_environment_variable():
-    assert logger._LOG_DIR == Path(os.environ["DROIDNET_LOG_DIR"])
+    assert Path(os.environ["DROIDNET_LOG_DIR"]) == logger._LOG_DIR

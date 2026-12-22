@@ -98,12 +98,13 @@ def test_menu_daemon_interrupt_reaches_scanner_cleanup(monkeypatch, capsys):
     cleaned = []
 
     def scanner(**kwargs):
-        assert kwargs == {"interactive": False, "auto_cut": False}
+        assert kwargs == {"interactive": False, "auto_cut": False, "profile": "quick"}
         try:
             raise KeyboardInterrupt
         finally:
             cleaned.append(True)
 
+    monkeypatch.setattr(menu, "_ask_profile", lambda default="quick": default)
     monkeypatch.setattr(menu, "_ask_auto_cut", lambda: False)
     monkeypatch.setattr(sentinel, "run_sentinel", scanner)
     menu._run_sentinel_daemon()

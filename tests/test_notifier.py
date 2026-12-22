@@ -126,3 +126,15 @@ def test_error_text_is_not_parsed_as_markup(tg):
     tg.side_effect = requests.RequestException("boom [/x]")
     notifier.send_telegram("hello")  # a "[/x]" in the error must not reach Rich unescaped
     assert "boom [/x]" in tg.text_of()
+
+
+def test_telegram_credentials_are_read_lazily_from_env(monkeypatch):
+    monkeypatch.setattr(notifier, "TELEGRAM_TOKEN", notifier._INITIAL_TELEGRAM_TOKEN)
+    monkeypatch.setattr(notifier, "TELEGRAM_CHAT_ID", notifier._INITIAL_TELEGRAM_CHAT_ID)
+    monkeypatch.setenv("TELEGRAM_TOKEN", "999:dynamic-secret-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "777")
+    post = Mock(return_value=_response(200, {"ok": True}))
+    monkeypatch.setattr(notifier.requests, "post", post)
+    assert notifier.send_telegram("<b>ping</b>") is True
+    assert "999:dynamic-secret-token" in post.call_args.args[0]
+    assert post.call_args.kwargs["json"]["chat_id"] == "777"

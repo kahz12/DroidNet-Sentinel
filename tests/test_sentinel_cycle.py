@@ -868,3 +868,38 @@ def test_daemon_skips_redundant_alert_when_unchanged_and_alerts_on_diff(monkeypa
     assert "+1 new" in alerts[0]["local_msg"]
     assert "192.0.2.30" in alerts[0]["telegram_msg"]
     assert "new-phone" in alerts[0]["telegram_msg"]
+
+
+def test_daemon_uses_monotonic_clock_for_rescan_and_purge_timers(monkeypatch):
+    mono = [1000.0]
+    monkeypatch.setattr(sentinel.time, "monotonic", lambda: mono[0])
+    _record_output(monkeypatch)
+    monkeypatch.setattr(sentinel, "get_wifi_info", lambda: {"ssid": "Home", "ip": "192.0.2.10"})
+    monkeypatch.setattr(sentinel, "load_user_config", lambda: {"db_retention_days": 30})
+    purge = Mock(return_value=0)
+    monkeypatch.setattr(sentinel, "purge_old_scans", purge)
+    stubs = _stub_scan_pipeline(
+        monkeypatch,
+        {"192.0.2.20": {"hostname": None, "mac": None, "vendor": None}},
+        {"192.0.2.20": ["Shield intact"]},
+    )
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            mono[0] += 300.0  # 5 min: neither rescan nor purge should fire
+            return None
+        if len(sleeps) == 2:
+            mono[0] += sentinel.RESCAN_HOURS * 3600 + 5.0  # past rescan, < 24h
+            return None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sentinel.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        sentinel._run_sentinel_loop(interactive=False, auto_cut=False, jobs=_fake_jobs(), dhcp=None)
+
+    assert stubs.ping_sweep.call_count == 2
+    assert purge.call_count == 1

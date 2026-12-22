@@ -15,7 +15,7 @@ pytest.importorskip("flask")
 from droidnet.core import database as db
 
 os.environ.setdefault("SENTINEL_PASS", "test-import-only")
-from droidnet.web import dashboard as dash  # noqa: E402
+from droidnet.web import dashboard as dash
 
 HOME, OFFICE = "Home Wi-Fi", "Office"
 ROUTER, PRINTER = "192.0.2.1", "198.51.100.30"

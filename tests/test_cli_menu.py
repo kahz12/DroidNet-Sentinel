@@ -249,23 +249,33 @@ def test_ctrl_c_inside_an_action_returns_to_the_menu(screen, keys, actions, monk
 
 # ── scan, daemon, Hunter, CVE Watcher, dashboard ───────────────────
 
-@pytest.mark.parametrize("answer, auto_cut", [("", False), ("n", False), ("y", True)])
-def test_quick_scan_asks_for_auto_cut_and_defaults_to_no(screen, keys, calls, answer, auto_cut):
-    keys(answer)
+@pytest.mark.parametrize("typed, profile, auto_cut", [
+    (("", ""),              "quick",    False),
+    (("", "n"),             "quick",    False),
+    (("", "y"),             "quick",    True),
+    (("standard", "n"),     "standard", False),
+    (("deep", "y"),         "deep",     True),
+])
+def test_quick_scan_asks_for_profile_and_auto_cut(screen, keys, calls, typed, profile, auto_cut):
+    keys(*typed)
     menu._run_sentinel_interactive()
-    assert calls == [("run_sentinel", (), {"interactive": True, "auto_cut": auto_cut})]
+    assert calls == [("run_sentinel", (), {"interactive": True, "auto_cut": auto_cut, "profile": profile})]
 
 
-@pytest.mark.parametrize("answer, auto_cut", [("", False), ("y", True)])
-def test_daemon_asks_for_auto_cut_and_defaults_to_no(screen, keys, calls, answer, auto_cut):
-    keys(answer)
+@pytest.mark.parametrize("typed, profile, auto_cut", [
+    (("", ""),              "quick",    False),
+    (("", "y"),             "quick",    True),
+    (("standard", "y"),     "standard", True),
+])
+def test_daemon_asks_for_profile_and_auto_cut(screen, keys, calls, typed, profile, auto_cut):
+    keys(*typed)
     menu._run_sentinel_daemon()
-    assert calls == [("run_sentinel", (), {"interactive": False, "auto_cut": auto_cut})]
+    assert calls == [("run_sentinel", (), {"interactive": False, "auto_cut": auto_cut, "profile": profile})]
 
 
 def test_ctrl_c_stops_the_daemon_and_returns_to_the_menu(screen, keys, calls, monkeypatch):
     monkeypatch.setattr(sentinel, "run_sentinel", _interrupt)
-    keys("")
+    keys("", "")
     menu._run_sentinel_daemon()     # must not raise
     assert "Daemon stopped." in screen()
 

@@ -29,12 +29,12 @@ import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from droidnet.config import BASE_DIR
+from droidnet.config import LOG_DIR
 
 # DROIDNET_LOG_DIR moves the log file elsewhere — a read-only install, or the
 # test suite, which must never write to the project's real logs/ directory.
 # Read once at import: the file handler is opened on the first get_logger().
-_LOG_DIR  = Path(os.environ["DROIDNET_LOG_DIR"]) if os.environ.get("DROIDNET_LOG_DIR") else BASE_DIR / "logs"
+_LOG_DIR  = Path(os.environ["DROIDNET_LOG_DIR"]) if os.environ.get("DROIDNET_LOG_DIR") else LOG_DIR
 _LOG_FILE = _LOG_DIR / "droidnet.log"
 
 _FILE_FORMAT  = "%(asctime)s %(levelname)-7s %(name)s :: %(message)s"

@@ -65,17 +65,15 @@ def test_journal_survives_scan_purge():
 
 def test_sigterm_becomes_keyboardinterrupt_and_handler_is_restored():
     before = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(KeyboardInterrupt):
-        with terminating_signals():
-            assert signal.getsignal(signal.SIGTERM) is not before
-            os.kill(os.getpid(), signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt), terminating_signals():
+        assert signal.getsignal(signal.SIGTERM) is not before
+        os.kill(os.getpid(), signal.SIGTERM)
     assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_sighup_is_also_trapped():
-    with pytest.raises(KeyboardInterrupt):
-        with terminating_signals():
-            os.kill(os.getpid(), signal.SIGHUP)
+    with pytest.raises(KeyboardInterrupt), terminating_signals():
+        os.kill(os.getpid(), signal.SIGHUP)
 
 
 def test_off_main_thread_is_a_noop():
@@ -113,9 +111,8 @@ def test_wake_lock_releases_even_on_error(monkeypatch):
     monkeypatch.setattr(utils, "has_command", lambda cmd: True)
     monkeypatch.setattr(utils.subprocess, "run",
                         lambda argv, **k: calls.append(argv[0]))
-    with pytest.raises(RuntimeError):
-        with utils.wake_lock():
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), utils.wake_lock():
+        raise RuntimeError("boom")
     assert calls == ["termux-wake-lock", "termux-wake-unlock"]
 
 

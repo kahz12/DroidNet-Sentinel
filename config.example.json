@@ -1,0 +1,7 @@
+{
+    "excluded_ips": [],
+    "trusted_ips": [
+        "192.168.1.1"
+    ],
+    "db_retention_days": 90
+}

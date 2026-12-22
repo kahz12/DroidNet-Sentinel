@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% set active_nav = "wifi" %}
+
+{% block title %}Sentinel · Wi-Fi posture{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>802.11 Wi-Fi security posture</h1>
+    <p>Latest wireless reconnaissance batch recorded by
+       <code>python main.py wifi</code>: encryption, TKIP hygiene,
+       PMF (802.11w) deauth protection, WPS state and Evil Twin checks.</p>
+</div>
+
+<section class="summary">
+    <div class="stat info"><div class="label">APs shown</div>
+         <div class="value">{{ counts.total }}</div></div>
+    <div class="stat {{ 'bad' if counts.critical else 'ok' }}"><div class="label">Critical APs</div>
+         <div class="value">{{ counts.critical }}</div></div>
+    <div class="stat {{ 'warn' if counts.deauth else 'ok' }}"><div class="label">Deauth vulnerable</div>
+         <div class="value">{{ counts.deauth }}</div></div>
+    <div class="stat {{ 'warn' if counts.wps_open else 'ok' }}"><div class="label">WPS unlocked</div>
+         <div class="value">{{ counts.wps_open }}</div></div>
+</section>
+
+{% if ssids %}
+<form class="filters" method="get" action="{{ url_for('wifi_page') }}">
+    <label>SSID
+        <select name="ssid">
+            <option value="">All SSIDs</option>
+            {% for name in ssids %}
+            <option value="{{ name }}" {% if name == selected_ssid %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <button type="submit">Apply</button>
+    {% if selected_ssid %}<a class="clear" href="{{ url_for('wifi_page') }}">Clear filter</a>{% endif %}
+</form>
+{% endif %}
+
+{% if aps %}
+<div class="table-wrap">
+<table class="alerts">
+    <thead>
+        <tr>
+            <th>SSID</th><th>BSSID</th><th class="num">Ch</th><th class="num">Signal</th>
+            <th>Security</th><th>PMF</th><th>WPS</th><th>Deauth?</th><th>Risk</th><th>Notes</th>
+        </tr>
+    </thead>
+    <tbody>
+    {% for ap in aps %}
+        <tr class="main">
+            <td>{% if ap.associated %}<strong>* {{ ap.ssid or '<hidden>' }}</strong>{% else %}{{ ap.ssid or '<hidden>' }}{% endif %}</td>
+            <td class="mono">{{ ap.bssid }}</td>
+            <td class="num">{{ ap.channel if ap.channel is not none else '—' }}</td>
+            <td class="num">{{ ap.signal_text }}</td>
+            <td>{{ ap.security }}</td>
+            <td>{{ ap.pmf }}</td>
+            <td>{{ ap.wps }}</td>
+            <td>{% if ap.deauth_vulnerable %}<span class="pill r-critical">Yes</span>{% else %}<span class="pill r-minimal">No</span>{% endif %}</td>
+            <td><span class="pill {{ risk_class.get(ap.risk, 'r-unknown') }}">{{ ap.risk }}</span></td>
+            <td>{{ ap.issues | join('; ') if ap.issues else 'Hardened' }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% elif selected_ssid %}
+    <div class="empty">
+        <div class="big">No APs match this SSID</div>
+        <a href="{{ url_for('wifi_page') }}">Show all APs</a>
+    </div>
+{% else %}
+    <div class="empty">
+        <div class="big">No Wi-Fi audits yet</div>
+        <p>Run <code>python main.py wifi</code> or <code>python main.py audit</code>
+           to capture nearby 802.11 access points.</p>
+    </div>
+{% endif %}
+{% endblock %}

@@ -157,20 +157,16 @@ def _parse_iw_bss(bssid: str, header_tail: str, lines: list[str]) -> dict:
         if m := _SSID_RE.match(raw):
             ssid = _unescape_iw_ssid(m.group(1))
         elif m := _FREQ_RE.match(raw):
-            try:
-                freq = float(m.group(1))
-            except ValueError:
-                pass
+            parsed_freq = _safe_float(m.group(1))
+            if parsed_freq is not None:
+                freq = parsed_freq
         elif m := _SIGNAL_RE.match(raw):
-            try:
-                signal = float(m.group(1))
-            except ValueError:
-                pass
+            parsed_signal = _safe_float(m.group(1))
+            if parsed_signal is not None:
+                signal = parsed_signal
         elif m := _CAP_RE.match(raw):
             has_privacy = "Privacy" in m.group(1)
-        elif m := _DS_CHAN_RE.match(raw):
-            channel = int(m.group(1))
-        elif channel is None and (m := _PRI_CHAN_RE.match(raw)):
+        elif (m := _DS_CHAN_RE.match(raw)) or (channel is None and (m := _PRI_CHAN_RE.match(raw))):
             channel = int(m.group(1))
 
         if section in ("rsn", "wpa"):
@@ -201,9 +197,12 @@ def _parse_iw_bss(bssid: str, header_tail: str, lines: list[str]) -> dict:
                         pmf = "required"
                     elif bits & 0x0080 and pmf != "required":
                         pmf = "optional"
-        elif section == "wps":
-            if "ap setup locked:" in stripped.lower() and "0x01" in stripped.lower():
-                wps = "locked"
+        elif (
+            section == "wps"
+            and "ap setup locked:" in stripped.lower()
+            and "0x01" in stripped.lower()
+        ):
+            wps = "locked"
 
     if channel is None:
         channel = freq_to_channel(freq)

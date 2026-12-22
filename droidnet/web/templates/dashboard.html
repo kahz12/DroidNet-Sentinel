@@ -52,6 +52,11 @@
                 {% if scan.gone_ips %}
                     <span class="pill gone">-{{ scan.gone_ips|length }} gone</span>
                 {% endif %}
+                <span class="export-links">
+                    <a class="pill" href="{{ url_for('export_scan_download', scan_id=scan.id, format='html') }}" title="Download self-contained HTML report">HTML</a>
+                    <a class="pill" href="{{ url_for('export_scan_download', scan_id=scan.id, format='md') }}" title="Download Markdown report">MD</a>
+                    <a class="pill" href="{{ url_for('export_scan_download', scan_id=scan.id, format='json') }}" title="Download JSON audit bundle">JSON</a>
+                </span>
             </div>
         </header>
 

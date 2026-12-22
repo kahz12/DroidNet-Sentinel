@@ -14,18 +14,21 @@ Authentication:
         export SENTINEL_PASS="mypassword"
 
 Routes:
-    GET  /login              → login form
-    POST /login              → authenticate and start session
-    POST /logout             → end session (CSRF-protected)
-    GET  /                   → HTML dashboard          (auth required)
-    GET  /alerts             → CVE alerts, filterable  (auth required)
-    GET  /guard-log          → ARP-cut audit journal   (auth required)
-    GET  /help               → in-app user guide       (auth required)
-    GET  /api/reports        → paginated scan JSON     (auth required)
-    GET  /api/scan/<id>/diff → diff JSON for one scan  (auth required)
-    GET  /api/alerts         → CVE alerts as JSON      (auth required)
-    GET  /api/exploits       → Hunter exploits as JSON (auth required)
-    GET  /api/guard-log      → guard events as JSON    (auth required)
+    GET  /login                → login form
+    POST /login                → authenticate and start session
+    POST /logout               → end session (CSRF-protected)
+    GET  /                     → HTML dashboard             (auth required)
+    GET  /alerts               → CVE alerts, filterable     (auth required)
+    GET  /wifi                 → 802.11 Wi-Fi posture       (auth required)
+    GET  /guard-log            → ARP-cut audit journal      (auth required)
+    GET  /help                 → in-app user guide          (auth required)
+    GET  /scan/<id>/export     → download HTML/MD/JSON      (auth required)
+    GET  /api/reports          → paginated scan JSON        (auth required)
+    GET  /api/scan/<id>/diff   → diff JSON for one scan     (auth required)
+    GET  /api/alerts           → CVE alerts as JSON         (auth required)
+    GET  /api/exploits         → Hunter exploits as JSON    (auth required)
+    GET  /api/wifi             → latest Wi-Fi audit as JSON (auth required)
+    GET  /api/guard-log        → guard events as JSON       (auth required)
 
 Data source:
     SQLite via droidnet.core.database (sentinel.db in the project root).
@@ -35,6 +38,7 @@ Data source:
 """
 
 import hmac
+import json
 import os
 import re
 import secrets
@@ -48,7 +52,7 @@ from threading import Lock
 from urllib.parse import urlparse
 
 from flask import (
-    Flask, abort, jsonify, redirect, render_template,
+    Flask, Response, abort, jsonify, redirect, render_template,
     request, session, url_for,
 )
 
@@ -59,17 +63,26 @@ from droidnet.core.database import (
     get_all_scans,
     get_all_scans_with_diffs,
     get_guard_events,
+    get_latest_wifi_audit,
     get_scan_diff,
     init_db,
     list_cve_alert_networks,
     list_cve_alerts,
     list_exploit_alert_networks,
     list_exploit_alerts,
+    list_wifi_audit_ssids,
     summarize_cve_alerts,
     summarize_exploit_alerts,
 )
 from droidnet.core.devices import is_locally_administered
 from droidnet.core.logger import get_logger
+from droidnet.modules.exporter import (
+    collect_audit_bundle,
+    render_html_report,
+    render_markdown_report,
+)
+from droidnet.modules.sentinel import _sanitize_ssid
+from droidnet.modules.wifi_recon import format_signal
 
 log = get_logger(__name__)
 
@@ -118,50 +131,73 @@ _cred_lock = Lock()
 # Auto-generated credentials are persisted at ~/.sentinel/credentials with
 # 0600 perms instead of being printed to stdout, where redirected logs or a
 # shared tmux pane could leak them. The env var still wins when set.
-_CRED_DIR  = Path.home() / ".sentinel"
-_CRED_FILE = _CRED_DIR / "credentials"
+_CRED_DIR    = Path.home() / ".sentinel"
+_CRED_FILE   = _CRED_DIR / "credentials"
+_SECRET_FILE = _CRED_DIR / "secret"
 
 
-def _read_persisted_password() -> str | None:
-    """
-    Return the password stored in ~/.sentinel/credentials (one line, plain
-    text). Refuses world/group-readable files. Returns None on miss/error.
-    """
+def _read_secret_file(path: Path) -> str | None:
+    """Read a single-line secret from *path*, refusing world/group-readable files."""
     try:
-        st = _CRED_FILE.stat()
+        st = path.stat()
     except OSError:
         return None
     if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-        log.warning("ignoring %s: not 0600 (mode=%o)", _CRED_FILE, st.st_mode & 0o777)
+        log.warning("ignoring %s: not 0600 (mode=%o)", path, st.st_mode & 0o777)
         return None
     try:
-        text = _CRED_FILE.read_text().strip()
+        text = path.read_text().strip()
     except OSError:
         return None
     return text or None
 
 
-def _persist_password(password: str) -> bool:
-    """
-    Atomically write *password* to ~/.sentinel/credentials with 0600 perms.
-    Returns True on success.
-    """
+def _write_secret_file(path: Path, secret: str) -> bool:
+    """Write *secret* to *path* with strict 0700 parent dir and 0600 file perms."""
     try:
-        _CRED_DIR.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(_CRED_DIR, 0o700)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(path.parent, 0o700)
         # Open with O_CREAT|O_WRONLY|O_TRUNC and explicit mode so we never
         # widen perms via umask races.
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(_CRED_FILE, flags, 0o600)
+        fd = os.open(path, flags, 0o600)
         try:
-            os.write(fd, password.encode())
+            os.write(fd, secret.encode())
         finally:
             os.close(fd)
-        os.chmod(_CRED_FILE, 0o600)
+        os.chmod(path, 0o600)
         return True
     except OSError as exc:
-        log.warning("could not persist credentials to %s: %s", _CRED_FILE, exc)
+        log.warning("could not persist secret to %s: %s", path, exc)
         return False
+
+
+def _read_persisted_password() -> str | None:
+    """Return the password stored in ~/.sentinel/credentials, or None."""
+    return _read_secret_file(_CRED_FILE)
+
+
+def _persist_password(password: str) -> bool:
+    """Write *password* to ~/.sentinel/credentials with 0600 perms."""
+    return _write_secret_file(_CRED_FILE, password)
+
+
+def _ensure_secret_key() -> str:
+    """Resolve Flask's secret key from SENTINEL_SECRET or ~/.sentinel/secret.
+
+    Persisting the generated key keeps user sessions valid across dashboard
+    restarts without touching disk at import time.
+    """
+    env_secret = os.environ.get("SENTINEL_SECRET")
+    if env_secret:
+        return env_secret
+    with _cred_lock:
+        persisted = _read_secret_file(_SECRET_FILE)
+        if persisted:
+            return persisted
+        generated = secrets.token_hex(32)
+        _write_secret_file(_SECRET_FILE, generated)
+        return generated
 
 
 def _ensure_credentials() -> tuple[str, str]:
@@ -657,6 +693,73 @@ def create_app() -> Flask:
             action_class    = _GUARD_ACTION_CLASS,
         )
 
+    @app.route("/wifi")
+    @login_required
+    def wifi_page():
+        """802.11 Wi-Fi posture from the latest reconnaissance batch."""
+        selected_ssid = (request.args.get("ssid") or "").strip() or None
+        raw_aps = get_latest_wifi_audit(ssid=selected_ssid)
+        aps = [{**ap, "signal_text": format_signal(ap.get("signal"))} for ap in raw_aps]
+        counts = {
+            "total":      len(aps),
+            "critical":   sum(1 for a in aps if a.get("risk") == "CRITICAL"),
+            "deauth":     sum(1 for a in aps if a.get("deauth_vulnerable")),
+            "wps_open":   sum(1 for a in aps if a.get("wps") == "enabled"),
+        }
+        ssids = list_wifi_audit_ssids()
+        risk_class = {
+            "CRITICAL": "r-critical",
+            "MEDIUM":   "r-medium",
+            "LOW":      "r-low",
+            "MINIMAL":  "r-minimal",
+        }
+        return render_template(
+            "wifi.html",
+            aps           = aps,
+            counts        = counts,
+            ssids         = ssids,
+            selected_ssid = selected_ssid,
+            risk_class    = risk_class,
+        )
+
+    @app.route("/scan/<int:scan_id>/export")
+    @login_required
+    def export_scan_download(scan_id: int):
+        """Render and download a self-contained HTML, Markdown or JSON audit report."""
+        fmt = (request.args.get("format") or "html").strip().lower()
+        if fmt not in ("html", "md", "json"):
+            abort(400, description="format must be html, md or json")
+        bundle = collect_audit_bundle(scan_id=scan_id)
+        if bundle is None:
+            abort(404)
+
+        safe_net = _sanitize_ssid(bundle["scan"]["network"])
+        safe_ts = _sanitize_ssid(bundle["scan"].get("scan_time") or str(scan_id))
+        filename = f"audit_{safe_net}_{safe_ts}.{fmt}"
+
+        if fmt == "html":
+            body = render_html_report(bundle)
+            mime = "text/html; charset=utf-8"
+        elif fmt == "md":
+            body = render_markdown_report(bundle)
+            mime = "text/markdown; charset=utf-8"
+        else:
+            body = json.dumps(bundle, indent=2, ensure_ascii=False)
+            mime = "application/json; charset=utf-8"
+
+        return Response(
+            body,
+            mimetype=mime,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.route("/api/wifi")
+    @login_required
+    def api_wifi():
+        """Latest 802.11 Wi-Fi audit batch as a JSON array, optionally filtered by ssid."""
+        ssid = (request.args.get("ssid") or "").strip() or None
+        return jsonify(get_latest_wifi_audit(ssid=ssid))
+
     @app.route("/api/alerts")
     @login_required
     def api_alerts():
@@ -748,6 +851,37 @@ def _print_startup_banner(host: str = "127.0.0.1", port: int = 5000) -> None:
         print(f"[+] http://{host}:{port}  (username: {user})")
 
 
+def serve_dashboard(
+    host: str = "127.0.0.1",
+    port: int = 5000,
+    *,
+    flask_app: Flask | None = None,
+) -> None:
+    """Serve the Command Center using Waitress when available, else Flask."""
+    target = app if flask_app is None else flask_app
+    if port == 5000:
+        _print_startup_banner(host=host)
+    else:
+        _print_startup_banner(host=host, port=port)
+    # Compare the underlying function object against Flask.run (bound-method
+    # identity changes on each lookup) so a custom app.run override takes
+    # precedence over the Waitress WSGI backend.
+    using_default_run = getattr(target.run, "__func__", None) is Flask.run
+    # Persist and reuse the signing key at serve time so sessions survive
+    # restarts without writing ~/.sentinel/secret on module import.
+    if target is app and using_default_run:
+        target.secret_key = _ensure_secret_key()
+    if using_default_run:
+        try:
+            import waitress
+        except ImportError:
+            pass
+        else:
+            log.info("dashboard serving via waitress host=%s port=%d", host, port)
+            waitress.serve(target, host=host, port=port, threads=4)
+            return
+    target.run(host=host, port=port, debug=False, use_reloader=False)
+
+
 if __name__ == "__main__":
-    _print_startup_banner(host="127.0.0.1")
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    serve_dashboard(host="127.0.0.1", port=5000)

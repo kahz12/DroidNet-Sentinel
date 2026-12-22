@@ -94,7 +94,7 @@ def _search(my_ip: str, targets: set[str], timeout: float,
             sock.settimeout(remaining)
             try:
                 data, (source, _) = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 break
             except OSError:
                 continue

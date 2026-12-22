@@ -16,6 +16,7 @@ Public API:
 """
 
 import json
+from pathlib import Path
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -45,9 +46,11 @@ def _has_open_ports(ports: list[str]) -> bool:
 @contextmanager
 def _conn():
     """Yield a connected, row-factory-enabled SQLite connection."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     try:
         yield conn
         conn.commit()
@@ -116,6 +119,9 @@ def batch_transaction():
 
 def init_db() -> None:
     """Create all tables if they do not exist. Safe to call repeatedly."""
+    db_target = str(DB_PATH)
+    if db_target != ":memory:" and not db_target.startswith("file:"):
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with _conn() as c:
         # WAL lets the dashboard read while the daemon writes, without blocking.
         # The mode persists in the database file, so setting it once is enough.
@@ -919,9 +925,15 @@ def summarize_exploit_alerts() -> dict:
 def refresh_scan_host_risks(scan_id: int) -> None:
     """Recompute stored ``hosts.risk`` for *scan_id* combining ports, CVEs and exploits.
 
+    Only alerts whose stored ``service`` is still exposed by the host in
+    *scan_id* elevate that host's risk, so patched services, closed ports and
+    DHCP-reassigned IPs do not inherit stale alerts from earlier scans.
+
     Uses ``_shared_conn()`` so callers running inside ``batch_transaction()``
     open no extra SQLite connections.
     """
+    from droidnet.modules.cpe_catalog import service_matches_ports
+
     with _shared_conn() as c:
         scan = c.execute("SELECT network FROM scans WHERE id = ?", (scan_id,)).fetchone()
         if not scan:
@@ -932,10 +944,10 @@ def refresh_scan_host_risks(scan_id: int) -> None:
         if not scan_targets:
             return
 
-        # Only CPE-confirmed CVEs elevate stored host risk; unconfirmed
-        # description-based candidate matches stay advisory until verified.
+        # Only CPE-confirmed CVEs matching a service currently open on the host
+        # elevate stored risk; unconfirmed candidate matches stay advisory.
         cve_rows = c.execute(
-            "SELECT ip, severity, impact FROM cve_alerts "
+            "SELECT ip, severity, impact, service FROM cve_alerts "
             "WHERE network = ? AND COALESCE(match_type, 'cpe') != 'candidate'",
             (network,),
         ).fetchall()
@@ -943,6 +955,9 @@ def refresh_scan_host_risks(scan_id: int) -> None:
         kev_ips: set[str] = set()
         for row in cve_rows:
             ip = row["ip"]
+            host_ports = scan_targets.get(ip)
+            if not host_ports or not service_matches_ports(row["service"], host_ports):
+                continue
             sev = row["severity"]
             prev = worst_cve_by_ip.get(ip)
             if prev is None or _severity_rank(sev) < _severity_rank(prev):
@@ -951,10 +966,16 @@ def refresh_scan_host_risks(scan_id: int) -> None:
                 kev_ips.add(ip)
 
         exp_rows = c.execute(
-            "SELECT ip, COUNT(*) AS n FROM exploit_alerts WHERE network = ? GROUP BY ip",
+            "SELECT ip, service FROM exploit_alerts WHERE network = ?",
             (network,),
         ).fetchall()
-        exploits_by_ip = {row["ip"]: int(row["n"]) for row in exp_rows}
+        exploits_by_ip: dict[str, int] = {}
+        for row in exp_rows:
+            ip = row["ip"]
+            host_ports = scan_targets.get(ip)
+            if not host_ports or not service_matches_ports(row["service"], host_ports):
+                continue
+            exploits_by_ip[ip] = exploits_by_ip.get(ip, 0) + 1
 
         updates = []
         for ip, ports in scan_targets.items():
@@ -1048,6 +1069,22 @@ def get_wifi_audit_batch(audit_batch: str) -> list[dict]:
             (audit_batch,),
         ).fetchall()
     return _wifi_rows_to_dicts(rows)
+
+
+def list_wifi_audit_ssids() -> list[str]:
+    """Sorted non-empty SSIDs present in the most recent Wi-Fi audit batch."""
+    with _conn() as c:
+        row = c.execute(
+            "SELECT audit_batch FROM wifi_audits ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return []
+        rows = c.execute(
+            "SELECT DISTINCT ssid FROM wifi_audits "
+            "WHERE audit_batch = ? AND ssid != '' ORDER BY ssid",
+            (row["audit_batch"],),
+        ).fetchall()
+    return [r["ssid"] for r in rows]
 
 
 def _wifi_rows_to_dicts(rows) -> list[dict]:

@@ -56,6 +56,6 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: ruff
-        run: python -m ruff check droidnet main.py tests --select F,E9,B
+        run: python -m ruff check droidnet main.py tests
       - name: vulture
         run: python -m vulture droidnet main.py --min-confidence 80

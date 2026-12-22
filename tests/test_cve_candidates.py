@@ -87,6 +87,13 @@ def test_apache_style_range_lists(version, expected):
     ("Foo versions 1.2 to 1.5 allow X.",           "1.4",    "1.6"),
     ("Foo from 2.2.0 until 2.6.0 allows X.",       "2.5.9",  "2.6.0"),
     ("Foo up to and including 4.1 allows X.",      "4.1",    "4.1.1"),
+    # Patch-suffix ordering (OpenSSH p1/p2, ProFTPD a/b, OpenSSL letters, Samba rc).
+    ("Foo before 9.3p2 allows X.",                 "9.3p1",  "9.3p2"),
+    ("Foo through 9.3p1 allows X.",                "9.3p1",  "9.3p2"),
+    ("Foo through 10.6 allows X.",                 "10.6p1", "10.7"),
+    ("Foo before 1.3.5b allows X.",                "1.3.5a", "1.3.5b"),
+    ("Foo 1.0.2m and earlier allows X.",           "1.0.2m", "1.0.2u"),
+    ("Foo before 3.0.25rc3 allows X.",             "3.0.25rc2", "3.0.25"),
 ])
 def test_range_phrasings(sentence, inside, outside):
     cves = [nvd("CVE-2026-0001", sentence)]

@@ -195,3 +195,34 @@ def test_fallback_from_vulners_to_catalogue_persists_exploitdb_source(monkeypatc
     assert len(found) == 1
     stored = db.list_exploit_alerts(network="lab", ip="192.0.2.1")
     assert stored[0]["source"] == "exploitdb"
+
+
+def test_vulners_api_key_is_read_lazily_from_env(monkeypatch, sources, out):
+    monkeypatch.setattr(hunter, "_searchsploit_path", lambda: None)
+    monkeypatch.setattr(config, "VULNERS_API_KEY", config._INITIAL_VULNERS_API_KEY)
+    monkeypatch.setenv("VULNERS_API_KEY", "lazy-vulners-key")
+    hunter.hunt_exploits("vsftpd 2.3.4")
+    sources["vulners"].assert_called_once_with("vsftpd 2.3.4", "lazy-vulners-key")
+
+
+def test_run_hunter_groups_identical_services_in_output_but_persists_per_host(
+        monkeypatch, sources, out):
+    monkeypatch.setattr(hunter, "_searchsploit_path", lambda: "/usr/bin/searchsploit")
+    sources["local"].return_value = [
+        {"Title": "nginx 1.18.0 - PoC", "Path": "exploits/linux/remote/50001.py",
+         "Date_Published": "2023-05-01"},
+    ]
+    db.save_scan(
+        "lab", "20261201_140000",
+        {
+            "192.0.2.1": ["80/tcp open http nginx 1.18.0"],
+            "192.0.2.2": ["80/tcp open http nginx 1.18.0"],
+        },
+    )
+    persisted = hunter.run_hunter()
+    text = out()
+    # One consolidated table for both hosts, yet both hosts persisted in DB.
+    assert text.count("nginx 1.18.0 - PoC") == 1
+    assert "192.0.2.1, 192.0.2.2" in text
+    assert {item["ip"] for item in persisted} == {"192.0.2.1", "192.0.2.2"}
+    assert {r["ip"] for r in db.list_exploit_alerts(network="lab")} == {"192.0.2.1", "192.0.2.2"}
