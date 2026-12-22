@@ -98,8 +98,8 @@ sudo apt install python3 python3-pip python3-venv nmap dsniff libnotify-bin iw
 git clone https://github.com/kahz12/DroidNet-Sentinel.git
 cd DroidNet-Sentinel
 python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-python main.py
+pip install -e ".[active]"        # or `pip install -e .` without scapy
+droidnet                          # or `python main.py`
 ```
 
 ### Android (Termux)
@@ -109,8 +109,8 @@ pkg install python nmap termux-api
 git clone https://github.com/kahz12/DroidNet-Sentinel.git
 cd DroidNet-Sentinel
 python -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-python main.py
+pip install -e .                  # add `[active]` for scapy or `[server]` for waitress
+droidnet                          # or `python main.py`
 ```
 
 `nmap` is required for all scanning; everything else is optional and only
@@ -228,7 +228,7 @@ cached in `nvd_cache/` and Hunter's Exploit-DB catalogue in
 ## Development
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 python -m pytest -q
 python -m ruff check droidnet main.py tests
 python -m vulture droidnet main.py --min-confidence 80

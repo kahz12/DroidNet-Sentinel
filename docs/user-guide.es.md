@@ -122,17 +122,17 @@ Watcher leen el último escaneo guardado, y el panel lee todo el historial.
 
 ### Paquetes de Python (se instalan con pip)
 
-| Paquete  | Para qué sirve                                | ¿Obligatorio? |
-|----------|-----------------------------------------------|---------------|
-| requests | Cliente HTTP para NVD, Vulners y Exploit-DB   | Sí            |
-| rich     | Interfaz de terminal (tablas, colores, menú)  | Sí            |
-| flask    | El panel web                                  | Sí            |
-| scapy    | Deauther, y el modo de reserva del Spoofer    | Opcional      |
+| Paquete  | Para qué sirve                                | ¿Obligatorio?          |
+|----------|-----------------------------------------------|------------------------|
+| requests | Cliente HTTP para NVD, Vulners y Exploit-DB   | Sí                     |
+| rich     | Interfaz de terminal (tablas, colores, menú)  | Sí                     |
+| flask    | El panel web                                  | Sí                     |
+| scapy    | Deauther, y el modo de reserva del Spoofer    | Opcional (`[active]`)  |
+| waitress | Servidor WSGI multihilo para el panel web     | Opcional (`[server]`)  |
 
-Los paquetes obligatorios están fijados a rangos compatibles en
-`requirements.txt`. `scapy` también aparece ahí, pero solo lo necesitan el
-Deauther y el modo de reserva del Spoofer; el resto de la herramienta
-funciona sin él.
+Todas las dependencias y extras opcionales se declaran en `pyproject.toml`.
+La instalación base (`pip install -e .`) mantiene ligeros los entornos Termux;
+añade `[active]` para `scapy` y `[server]` para `waitress`.
 
 ### Herramientas del sistema
 
@@ -152,8 +152,8 @@ git clone https://github.com/kahz12/DroidNet-Sentinel.git
 cd DroidNet-Sentinel
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
-python main.py
+pip install -e ".[active]"        # o `pip install -e .` sin scapy
+droidnet                          # o `python main.py`
 ```
 
 La línea de `apt` instala más que lo mínimo para que funcionen todos los
@@ -170,8 +170,8 @@ git clone https://github.com/kahz12/DroidNet-Sentinel.git
 cd DroidNet-Sentinel
 python -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
-python main.py
+pip install -e .
+droidnet                          # o `python main.py`
 ```
 
 Instala también la aplicación complementaria Termux:API, para que funcionen
@@ -1035,9 +1035,9 @@ confírmalo con la versión real del firmware o del paquete.
 Instala las dependencias de desarrollo y ejecuta las comprobaciones:
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 python -m pytest -q
-python -m ruff check droidnet main.py tests --select F,E9,B
+python -m ruff check droidnet main.py tests
 python -m vulture droidnet main.py --min-confidence 80
 ```
 
